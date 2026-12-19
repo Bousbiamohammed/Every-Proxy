@@ -52,7 +52,7 @@ export function SparklineSvg({ samples }: SparklineSvgProps) {
           <path
             d={recvPath}
             fill="none"
-            stroke="#0F766E"
+            stroke="#4338CA"
             strokeWidth="1.8"
             strokeLinecap="round"
             strokeLinejoin="round"
@@ -62,7 +62,7 @@ export function SparklineSvg({ samples }: SparklineSvgProps) {
           <path
             d={sentPath}
             fill="none"
-            stroke="#2563EB"
+            stroke="#00C5D8"
             strokeWidth="1.8"
             strokeLinecap="round"
             strokeLinejoin="round"

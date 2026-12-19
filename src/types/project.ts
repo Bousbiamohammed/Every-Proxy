@@ -12,10 +12,12 @@ export type FileCategory = 'gradle' | 'manifest' | 'kotlin' | 'layout' | 'resour
 
 export interface GeneratedFile {
   path: string;
-  language: 'kotlin' | 'xml' | 'gradle' | 'properties' | 'markdown' | 'shell' | 'proguard';
+  language: 'kotlin' | 'xml' | 'gradle' | 'properties' | 'markdown' | 'shell' | 'proguard' | 'png';
   category: FileCategory;
   description: string;
   content: string;
+  isBinary?: boolean;
+  assetUrl?: string;
 }
 
 export interface NetworkIface {

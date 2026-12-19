@@ -25,9 +25,14 @@ export function TopBar({ activeTab, onSelectTab, onDownloadZip, downloading }: T
             e.preventDefault();
             onSelectTab('preview');
           }}
-          className="font-display text-lg font-semibold tracking-tight text-[#0F172A] whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-2.5 font-display text-lg font-semibold tracking-tight text-[#0F172A] whitespace-nowrap shrink-0"
         >
-          ProxyRelay Studio
+          <img
+            src="/assets/brand/logo-header.png"
+            alt="ProxyRelay logo"
+            className="h-7 w-7 rounded-lg object-contain"
+          />
+          <span>ProxyRelay Studio</span>
         </a>
 
         <nav className="flex items-center gap-6" aria-label="Workspace sections">
@@ -40,13 +45,13 @@ export function TopBar({ activeTab, onSelectTab, onDownloadZip, downloading }: T
                 onClick={() => onSelectTab(item.id)}
                 className={`relative py-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   isActive
-                    ? 'text-[#2563EB]'
+                    ? 'text-[#4338CA]'
                     : 'text-[#475569] hover:text-[#0F172A]'
                 }`}
               >
                 {item.label}
                 {isActive && (
-                  <span className="absolute right-0 bottom-[-14px] left-0 h-[2px] bg-[#2563EB]" />
+                  <span className="absolute right-0 bottom-[-14px] left-0 h-[2px] bg-[#4338CA]" />
                 )}
               </button>
             );
@@ -58,7 +63,7 @@ export function TopBar({ activeTab, onSelectTab, onDownloadZip, downloading }: T
             type="button"
             onClick={onDownloadZip}
             disabled={downloading}
-            className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-[#2563EB] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#1D4ED8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-[#00C5D8] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#00A8B8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4338CA] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="h-4 w-4" aria-hidden="true" />
             <span>{downloading ? 'Packing...' : 'Download ZIP'}</span>

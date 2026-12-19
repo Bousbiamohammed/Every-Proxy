@@ -20,6 +20,19 @@ const SURVIVABILITY_ITEMS = [
   'Honest UI state: switches reflect actual bound ServerSocket status and display a notice banner if Android killed or restarted the service.',
 ];
 
+const PERFORMANCE_ITEMS = [
+  'TCP_NODELAY enabled on both client and upstream sockets for HTTP and SOCKS tunnels to eliminate Nagle lag.',
+  'Simultaneous bidirectional copy using two parallel threads (client→upstream and upstream→client), never sequential.',
+  '64 KB copy buffers with receiveBufferSize and sendBufferSize ≥ 64 KB on both sides; HTTP bodies stream without buffering full responses in memory.',
+  'Non-blocking bounded ring-buffer SessionLogger (300 entries) fed via ArrayBlockingQueue and drained on a low-priority daemon thread.',
+  'Bounded ThreadPoolExecutor (8 core, 64 max, bounded queue) for accept handling with zero per-connection work on the accept thread.',
+  'In-memory DNS cache (DnsCache.kt, 5-minute TTL) so repeated host lookups do not re-resolve.',
+  'HTTP/1.1 keep-alive with upstream socket reuse for plain HTTP, and no read timeout (soTimeout = 0) on CONNECT and SOCKS tunnels.',
+  'SO_REUSEADDR on listeners and deterministic socket close in finally blocks so ports free immediately on stop.',
+  'PARTIAL_WAKE_LOCK held while any server runs, with zero per-connection work on the main thread.',
+  'Live per-server throughput (bytes/sec in and out) on each server card and in the Live Traffic panel.',
+];
+
 export function BuildGuide({ config }: BuildGuideProps) {
   const appName = config.appName.trim() || 'ProxyRelay';
 
@@ -49,6 +62,46 @@ export function BuildGuide({ config }: BuildGuideProps) {
         </p>
       </section>
 
+      {/* Brand Identity & App Icons */}
+      <section className="rounded-xl border border-[#E2E8F0] bg-white p-6">
+        <h2 className="text-base font-semibold text-[#0F172A]">App Identity, Icons &amp; Theme</h2>
+        <div className="mt-2 grid grid-cols-1 gap-4 sm:grid-cols-2 text-sm leading-relaxed text-[#475569]">
+          <div className="space-y-1.5">
+            <p>
+              <strong>Adaptive &amp; round icons:</strong>{' '}
+              <code className="font-mono text-xs">mipmap-anydpi-v26/ic_launcher.xml</code> and{' '}
+              <code className="font-mono text-xs">ic_launcher_round.xml</code> use solid{' '}
+              <code className="font-mono text-xs">#00C5D8</code>, a safe-zone foreground mark
+              (53% of the 108dp canvas, inside 66dp), and an Android 13+{' '}
+              <code className="font-mono text-xs">&lt;monochrome&gt;</code> alpha mask layer.
+            </p>
+            <p>
+              <strong>Legacy PNG mipmaps:</strong>{' '}
+              <code className="font-mono text-xs">ic_launcher.png</code> and{' '}
+              <code className="font-mono text-xs">ic_launcher_round.png</code> bundled at mdpi (48),
+              hdpi (72), xhdpi (96), xxhdpi (144), and xxxhdpi (192).
+            </p>
+          </div>
+          <div className="space-y-1.5">
+            <p>
+              <strong>SplashScreen &amp; header:</strong>{' '}
+              <code className="font-mono text-xs">Theme.ProxyRelay.Starting</code> centers the white
+              mark on <code className="font-mono text-xs">#00C5D8</code> via the Android 12+
+              SplashScreen API with a matching pre-12{' '}
+              <code className="font-mono text-xs">windowBackground</code>, and the toolbar places
+              the mark next to <strong>ProxyRelay</strong>.
+            </p>
+            <p>
+              <strong>Notifications &amp; palette:</strong> white-on-transparent{' '}
+              <code className="font-mono text-xs">ic_stat_proxy.png</code> small icon plus cyan
+              large icon. Material theme uses <code className="font-mono text-xs">#00C5D8</code>{' '}
+              primary (white text) and accessible non-cyan Indigo{' '}
+              <code className="font-mono text-xs">#4338CA</code> accent.
+            </p>
+          </div>
+        </div>
+      </section>
+
       {/* Per-Server Edit Sheet */}
       <section className="rounded-xl border border-[#E2E8F0] bg-white p-6">
         <h2 className="text-base font-semibold text-[#0F172A]">Per-Server Edit Sheet</h2>
@@ -60,6 +113,31 @@ export function BuildGuide({ config }: BuildGuideProps) {
           mDNS via <code className="font-mono text-xs">NsdManager</code>, per-server Basic auth, a
           non-saving <strong>Test</strong> button, and <strong>Cancel / Save</strong> with instant
           listener rebinding.
+        </p>
+      </section>
+
+      {/* Performance Optimizations & Speed Tips */}
+      <section className="rounded-xl border border-[#E2E8F0] bg-white p-6">
+        <h2 className="text-base font-semibold text-[#0F172A]">
+          Proxy Performance &amp; Throughput Optimizations
+        </h2>
+        <p className="mt-1.5 text-sm leading-relaxed text-[#475569]">
+          Built to minimize latency and keep throughput high across client devices:
+        </p>
+        <ol className="mt-4 space-y-2 text-sm leading-relaxed text-[#334155]">
+          {PERFORMANCE_ITEMS.map((item, idx) => (
+            <li key={idx} className="flex gap-3">
+              <span className="w-6 shrink-0 font-mono text-xs font-medium tabular-nums text-[#2563EB]">
+                {String(idx + 1).padStart(2, '0')}.
+              </span>
+              <span>{item}</span>
+            </li>
+          ))}
+        </ol>
+        <p className="mt-4 rounded-lg bg-[#F1F5F9] px-3.5 py-2.5 text-xs leading-relaxed text-[#334155]">
+          <strong>Hotspot &amp; VPN Speed Tip:</strong> On a hotspot, <strong>5 GHz</strong> gives
+          far more throughput than 2.4 GHz. If speeds are still low, the{' '}
+          <strong>VPN tunnel itself</strong> is often the real bottleneck.
         </p>
       </section>
 

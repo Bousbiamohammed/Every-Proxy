@@ -145,11 +145,35 @@ export function CodeExplorer({ files }: CodeExplorerProps) {
                 </button>
               </div>
 
-              <div className="thin-scroll max-h-[640px] overflow-auto bg-[#0F172A] p-4 rounded-b-xl">
-                <pre className="font-mono text-xs leading-relaxed text-[#E2E8F0]">
-                  <code>{activeFile.content}</code>
-                </pre>
-              </div>
+              {activeFile.isBinary && activeFile.assetUrl ? (
+                <div className="flex min-h-[380px] flex-col items-center justify-center gap-4 rounded-b-xl bg-[#F8FAFC] p-8">
+                  <div
+                    className="flex items-center justify-center rounded-2xl border border-[#E2E8F0] p-8 shadow-sm"
+                    style={{
+                      backgroundImage:
+                        'linear-gradient(45deg, #E2E8F0 25%, transparent 25%), linear-gradient(-45deg, #E2E8F0 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #E2E8F0 75%), linear-gradient(-45deg, transparent 75%, #E2E8F0 75%)',
+                      backgroundSize: '16px 16px',
+                      backgroundPosition: '0 0, 0 8px, 8px -8px, -8px 0px',
+                      backgroundColor: '#FFFFFF',
+                    }}
+                  >
+                    <img
+                      src={activeFile.assetUrl}
+                      alt={activeFile.path}
+                      className="max-h-56 max-w-56 object-contain"
+                    />
+                  </div>
+                  <div className="font-mono text-xs text-[#475569]">
+                    Bundled as binary PNG inside the exported Android Studio ZIP
+                  </div>
+                </div>
+              ) : (
+                <div className="thin-scroll max-h-[640px] overflow-auto bg-[#0F172A] p-4 rounded-b-xl">
+                  <pre className="font-mono text-xs leading-relaxed text-[#E2E8F0]">
+                    <code>{activeFile.content}</code>
+                  </pre>
+                </div>
+              )}
             </>
           ) : (
             <div className="p-8 text-sm text-[#64748B]">Select a file to inspect its code.</div>

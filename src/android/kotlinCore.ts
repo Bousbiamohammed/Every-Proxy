@@ -57,6 +57,13 @@ data class TrafficSample(
     val receivedBytesPerSec: Long
 )
 
+data class ServerTrafficSnapshot(
+    val sentBytesPerSec: Long = 0L,
+    val receivedBytesPerSec: Long = 0L,
+    val totalSent: Long = 0L,
+    val totalReceived: Long = 0L
+)
+
 data class TrafficSnapshot(
     val totalSent: Long = 0L,
     val totalReceived: Long = 0L,
@@ -66,6 +73,9 @@ data class TrafficSnapshot(
     val maxReceivedPerSec: Long = 0L,
     val activeConnections: Int = 0,
     val recentConnections: Int = 0,
+    val http: ServerTrafficSnapshot = ServerTrafficSnapshot(),
+    val socks: ServerTrafficSnapshot = ServerTrafficSnapshot(),
+    val pac: ServerTrafficSnapshot = ServerTrafficSnapshot(),
     val history: List<TrafficSample> = emptyList()
 )
 
@@ -422,7 +432,7 @@ class ProxyPreferences(context: Context) {
       path: `${base}/core/SessionLogger.kt`,
       language: 'kotlin',
       category: 'kotlin',
-      description: 'Thread-safe bounded ring buffer for session log entries with copy and clear support.',
+      description: 'Non-blocking bounded ring-buffer logger drained asynchronously so logging never stalls socket copy threads.',
       content: `package ${pkg}.core
 
 import ${pkg}.model.LogEntry
@@ -432,45 +442,89 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.atomic.AtomicBoolean
 
-class SessionLogger(private val maxEntries: Int = 250) {
+class SessionLogger(private val maxEntries: Int = 300) {
+    private val queue = ArrayBlockingQueue<LogEntry>(512)
+    private val ring = arrayOfNulls<LogEntry>(maxEntries)
+    private var head = 0
+    private var size = 0
     private val lock = Any()
-    private val buffer = ArrayDeque<LogEntry>()
-    private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val timeFormat = ThreadLocal.withInitial { SimpleDateFormat("HH:mm:ss", Locale.US) }
+    private val running = AtomicBoolean(true)
+
     private val _logs = MutableStateFlow<List<LogEntry>>(emptyList())
     val logs: StateFlow<List<LogEntry>> = _logs.asStateFlow()
 
-    fun info(tag: String, message: String) = add(tag, "INFO", message)
-    fun warn(tag: String, message: String) = add(tag, "WARN", message)
-    fun error(tag: String, message: String) = add(tag, "ERR", message)
-
-    private fun add(tag: String, level: String, message: String) {
-        synchronized(lock) {
-            val entry = LogEntry(
-                timestamp = LatinDigits.toLatinDigits(timeFormat.format(Date())),
-                tag = tag,
-                level = level,
-                message = LatinDigits.toLatinDigits(message)
-            )
-            buffer.addFirst(entry)
-            while (buffer.size > maxEntries) {
-                buffer.removeLast()
+    init {
+        Thread({
+            val batch = ArrayList<LogEntry>(32)
+            while (running.get()) {
+                try {
+                    val first = queue.take()
+                    batch.add(first)
+                    queue.drainTo(batch, 63)
+                    synchronized(lock) {
+                        for (entry in batch) {
+                            ring[head] = entry
+                            head = (head + 1) % maxEntries
+                            if (size < maxEntries) size++
+                        }
+                        _logs.value = snapshotNewestFirstLocked()
+                    }
+                    batch.clear()
+                } catch (_: InterruptedException) {
+                    break
+                }
             }
-            _logs.value = buffer.toList()
+        }, "proxy-logger").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+            start()
         }
     }
 
+    fun info(tag: String, message: String) = enqueue(tag, "INFO", message)
+    fun warn(tag: String, message: String) = enqueue(tag, "WARN", message)
+    fun error(tag: String, message: String) = enqueue(tag, "ERR", message)
+
+    // Never blocks the caller: drops immediately if the queue is saturated
+    private fun enqueue(tag: String, level: String, message: String) {
+        val fmt = timeFormat.get() ?: SimpleDateFormat("HH:mm:ss", Locale.US)
+        val entry = LogEntry(
+            timestamp = LatinDigits.toLatinDigits(fmt.format(Date())),
+            tag = tag,
+            level = level,
+            message = LatinDigits.toLatinDigits(message)
+        )
+        queue.offer(entry)
+    }
+
     fun clear() {
+        queue.clear()
         synchronized(lock) {
-            buffer.clear()
+            for (i in ring.indices) ring[i] = null
+            head = 0
+            size = 0
             _logs.value = emptyList()
         }
     }
 
     fun asPlainText(): String {
         synchronized(lock) {
-            return buffer.reversed().joinToString("\\n") { it.format() }
+            return snapshotNewestFirstLocked().reversed().joinToString("\\n") { it.format() }
         }
+    }
+
+    private fun snapshotNewestFirstLocked(): List<LogEntry> {
+        if (size == 0) return emptyList()
+        val out = ArrayList<LogEntry>(size)
+        for (i in 0 until size) {
+            val idx = (head - 1 - i + maxEntries) % maxEntries
+            ring[idx]?.let { out.add(it) }
+        }
+        return out
     }
 }
 `,
@@ -479,9 +533,11 @@ class SessionLogger(private val maxEntries: Int = 250) {
       path: `${base}/core/TrafficMeter.kt`,
       language: 'kotlin',
       category: 'kotlin',
-      description: 'Atomic traffic counters (sent/received, current, max, total) and active/recent connection tracking with 60-sample sparkline ring buffer.',
+      description: 'Lock-free atomic traffic counters tracking both aggregate and per-server (HTTP, SOCKS, PAC) bytes/sec in and out.',
       content: `package ${pkg}.core
 
+import ${pkg}.model.ServerKind
+import ${pkg}.model.ServerTrafficSnapshot
 import ${pkg}.model.TrafficSample
 import ${pkg}.model.TrafficSnapshot
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -491,6 +547,38 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 class TrafficMeter(private val historyLimit: Int = 60) {
+    private class ServerCounters {
+        val totalSent = AtomicLong(0L)
+        val totalReceived = AtomicLong(0L)
+        val windowSent = AtomicLong(0L)
+        val windowReceived = AtomicLong(0L)
+
+        fun addSent(bytes: Long) {
+            totalSent.addAndGet(bytes)
+            windowSent.addAndGet(bytes)
+        }
+
+        fun addReceived(bytes: Long) {
+            totalReceived.addAndGet(bytes)
+            windowReceived.addAndGet(bytes)
+        }
+
+        fun tick(): ServerTrafficSnapshot {
+            val sent = windowSent.getAndSet(0L)
+            val recv = windowReceived.getAndSet(0L)
+            return ServerTrafficSnapshot(
+                sentBytesPerSec = sent,
+                receivedBytesPerSec = recv,
+                totalSent = totalSent.get(),
+                totalReceived = totalReceived.get()
+            )
+        }
+    }
+
+    private val httpCounters = ServerCounters()
+    private val socksCounters = ServerCounters()
+    private val pacCounters = ServerCounters()
+
     private val totalSent = AtomicLong(0L)
     private val totalReceived = AtomicLong(0L)
     private val windowSent = AtomicLong(0L)
@@ -505,31 +593,39 @@ class TrafficMeter(private val historyLimit: Int = 60) {
     private val _snapshot = MutableStateFlow(TrafficSnapshot())
     val snapshot: StateFlow<TrafficSnapshot> = _snapshot.asStateFlow()
 
-    fun addSent(bytes: Long) {
-        if (bytes > 0) {
-            totalSent.addAndGet(bytes)
-            windowSent.addAndGet(bytes)
-        }
+    fun addSent(bytes: Long) = addSent(ServerKind.HTTP, bytes)
+
+    fun addSent(kind: ServerKind, bytes: Long) {
+        if (bytes <= 0) return
+        totalSent.addAndGet(bytes)
+        windowSent.addAndGet(bytes)
+        countersFor(kind).addSent(bytes)
     }
 
-    fun addReceived(bytes: Long) {
-        if (bytes > 0) {
-            totalReceived.addAndGet(bytes)
-            windowReceived.addAndGet(bytes)
-        }
+    fun addReceived(bytes: Long) = addReceived(ServerKind.HTTP, bytes)
+
+    fun addReceived(kind: ServerKind, bytes: Long) {
+        if (bytes <= 0) return
+        totalReceived.addAndGet(bytes)
+        windowReceived.addAndGet(bytes)
+        countersFor(kind).addReceived(bytes)
+    }
+
+    private fun countersFor(kind: ServerKind): ServerCounters = when (kind) {
+        ServerKind.HTTP -> httpCounters
+        ServerKind.SOCKS -> socksCounters
+        ServerKind.PAC -> pacCounters
     }
 
     fun onConnectionOpened() {
         activeConnections.incrementAndGet()
         recentConnections.incrementAndGet()
-        emitImmediate()
     }
 
     fun onConnectionClosed() {
         if (activeConnections.decrementAndGet() < 0) {
             activeConnections.set(0)
         }
-        emitImmediate()
     }
 
     fun tickOneSecond() {
@@ -537,6 +633,10 @@ class TrafficMeter(private val historyLimit: Int = 60) {
         val recvNow = windowReceived.getAndSet(0L)
         if (sentNow > maxSentPerSec) maxSentPerSec = sentNow
         if (recvNow > maxReceivedPerSec) maxReceivedPerSec = recvNow
+
+        val httpSnap = httpCounters.tick()
+        val socksSnap = socksCounters.tick()
+        val pacSnap = pacCounters.tick()
 
         synchronized(history) {
             history.addLast(TrafficSample(sentNow, recvNow))
@@ -552,21 +652,76 @@ class TrafficMeter(private val historyLimit: Int = 60) {
                 maxReceivedPerSec = maxReceivedPerSec,
                 activeConnections = activeConnections.get(),
                 recentConnections = recentConnections.get(),
+                http = httpSnap,
+                socks = socksSnap,
+                pac = pacSnap,
                 history = history.toList()
             )
         }
     }
 
-    private fun emitImmediate() {
+    fun resetActiveConnections() {
+        activeConnections.set(0)
         _snapshot.value = _snapshot.value.copy(
-            activeConnections = activeConnections.get(),
+            activeConnections = 0,
             recentConnections = recentConnections.get()
         )
     }
+}
+`,
+    },
+    {
+      path: `${base}/core/DnsCache.kt`,
+      language: 'kotlin',
+      category: 'kotlin',
+      description: 'In-memory DNS cache with 5-minute TTL so repeated hosts skip repeated DNS lookups.',
+      content: `package ${pkg}.core
 
-    fun resetActiveConnections() {
-        activeConnections.set(0)
-        emitImmediate()
+import java.net.InetAddress
+import java.util.concurrent.ConcurrentHashMap
+
+object DnsCache {
+    private const val TTL_MS = 5 * 60 * 1000L
+    private const val MAX_ENTRIES = 512
+
+    private data class Entry(val address: InetAddress, val expiresAtMs: Long)
+
+    private val cache = ConcurrentHashMap<String, Entry>()
+
+    fun resolve(host: String): InetAddress {
+        val key = host.trim().lowercase()
+        if (isLiteralIp(key)) {
+            return InetAddress.getByName(key)
+        }
+
+        val now = System.currentTimeMillis()
+        cache[key]?.let { entry ->
+            if (entry.expiresAtMs > now) return entry.address
+            cache.remove(key)
+        }
+
+        val resolved = InetAddress.getByName(key)
+        if (cache.size >= MAX_ENTRIES) {
+            cache.entries.removeIf { it.value.expiresAtMs <= now }
+            if (cache.size >= MAX_ENTRIES) {
+                cache.clear()
+            }
+        }
+        cache[key] = Entry(resolved, now + TTL_MS)
+        return resolved
+    }
+
+    fun clear() {
+        cache.clear()
+    }
+
+    private fun isLiteralIp(host: String): Boolean {
+        if (host.contains(':')) return true
+        if (host.isEmpty()) return false
+        for (ch in host) {
+            if (ch != '.' && ch !in '0'..'9') return false
+        }
+        return true
     }
 }
 `,
@@ -994,63 +1149,179 @@ class NetworkMonitor(
       path: `${base}/proxy/SocketRelay.kt`,
       language: 'kotlin',
       category: 'kotlin',
-      description: 'Bidirectional socket stream copier with atomic traffic metering and clean coroutine cancellation.',
+      description: 'High-throughput bidirectional socket copier with TCP_NODELAY, 64 KB buffers, bounded ThreadPoolExecutor, and zero whole-body buffering.',
       content: `package ${pkg}.proxy
 
 import ${pkg}.core.TrafficMeter
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import ${pkg}.model.ServerKind
+import java.io.BufferedInputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.Socket
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 object SocketRelay {
-    private const val BUFFER_SIZE = 8192
+    const val BUFFER_SIZE = 65_536
+    const val SOCKET_BUFFER_SIZE = 65_536
 
-    suspend fun relay(
+    private val relayThreadCounter = AtomicInteger(1)
+    private val relayExecutor = ThreadPoolExecutor(
+        8,
+        64,
+        60L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(256),
+        ThreadFactory { runnable ->
+            Thread(runnable, "proxy-relay-\${relayThreadCounter.getAndIncrement()}").apply {
+                isDaemon = true
+            }
+        },
+        ThreadPoolExecutor.CallerRunsPolicy()
+    )
+
+    fun tuneSocket(socket: Socket, readTimeoutMs: Int) {
+        runCatching { socket.tcpNoDelay = true }
+        runCatching {
+            if (socket.receiveBufferSize < SOCKET_BUFFER_SIZE) {
+                socket.receiveBufferSize = SOCKET_BUFFER_SIZE
+            }
+        }
+        runCatching {
+            if (socket.sendBufferSize < SOCKET_BUFFER_SIZE) {
+                socket.sendBufferSize = SOCKET_BUFFER_SIZE
+            }
+        }
+        runCatching { socket.soTimeout = readTimeoutMs }
+    }
+
+    /**
+     * Copies client -> remote and remote -> client simultaneously on two threads.
+     * The calling worker thread pumps upload; relayExecutor pumps download.
+     */
+    fun relay(
         client: Socket,
         remote: Socket,
-        meter: TrafficMeter
-    ) = coroutineScope {
-        val uploadJob = launch(Dispatchers.IO) {
+        meter: TrafficMeter,
+        kind: ServerKind
+    ) {
+        // Ensure raw bidirectional tunnels never time out while idle
+        runCatching { client.soTimeout = 0 }
+        runCatching { remote.soTimeout = 0 }
+
+        val done = CountDownLatch(1)
+        relayExecutor.execute {
+            try {
+                copyStream(
+                    input = remote.getInputStream(),
+                    output = client.getOutputStream(),
+                    onBytes = { meter.addReceived(kind, it) }
+                )
+                runCatching { client.shutdownOutput() }
+            } finally {
+                done.countDown()
+            }
+        }
+
+        try {
             copyStream(
                 input = client.getInputStream(),
                 output = remote.getOutputStream(),
-                onBytes = meter::addSent
+                onBytes = { meter.addSent(kind, it) }
             )
             runCatching { remote.shutdownOutput() }
+        } finally {
+            runCatching { done.await() }
         }
-        val downloadJob = launch(Dispatchers.IO) {
-            copyStream(
-                input = remote.getInputStream(),
-                output = client.getOutputStream(),
-                onBytes = meter::addReceived
-            )
-            runCatching { client.shutdownOutput() }
-        }
-        uploadJob.join()
-        downloadJob.join()
     }
 
-    private suspend fun copyStream(
+    fun copyStream(
         input: InputStream,
         output: OutputStream,
         onBytes: (Long) -> Unit
-    ) = withContext(Dispatchers.IO) {
+    ) {
         val buffer = ByteArray(BUFFER_SIZE)
         try {
             while (true) {
                 val read = input.read(buffer)
                 if (read <= 0) break
                 output.write(buffer, 0, read)
-                output.flush()
                 onBytes(read.toLong())
             }
         } catch (_: Exception) {
             // Normal socket close or reset
         }
+    }
+
+    fun copyFixedLength(
+        input: InputStream,
+        output: OutputStream,
+        contentLength: Long,
+        onBytes: (Long) -> Unit
+    ): Boolean {
+        val buffer = ByteArray(BUFFER_SIZE)
+        var remaining = contentLength
+        while (remaining > 0L) {
+            val toRead = if (remaining < BUFFER_SIZE) remaining.toInt() else BUFFER_SIZE
+            val read = input.read(buffer, 0, toRead)
+            if (read <= 0) return false
+            output.write(buffer, 0, read)
+            remaining -= read
+            onBytes(read.toLong())
+        }
+        return true
+    }
+
+    fun copyChunked(
+        input: BufferedInputStream,
+        output: OutputStream,
+        onBytes: (Long) -> Unit
+    ): Boolean {
+        while (true) {
+            val sizeLineBytes = readLineBytes(input) ?: return false
+            output.write(sizeLineBytes)
+            onBytes(sizeLineBytes.size.toLong())
+
+            val sizeLine = String(sizeLineBytes, Charsets.ISO_8859_1).trim()
+            val hex = sizeLine.substringBefore(';').trim()
+            val chunkSize = hex.toLongOrNull(16) ?: return false
+
+            if (chunkSize == 0L) {
+                // Copy optional trailers until blank CRLF line
+                while (true) {
+                    val trailer = readLineBytes(input) ?: return false
+                    output.write(trailer)
+                    onBytes(trailer.size.toLong())
+                    if (trailer.size == 2 && trailer[0] == '\\r'.code.toByte() && trailer[1] == '\\n'.code.toByte()) {
+                        return true
+                    }
+                    if (trailer.size == 1 && trailer[0] == '\\n'.code.toByte()) {
+                        return true
+                    }
+                }
+            }
+
+            if (!copyFixedLength(input, output, chunkSize, onBytes)) return false
+
+            val crlf = readLineBytes(input) ?: return false
+            output.write(crlf)
+            onBytes(crlf.size.toLong())
+        }
+    }
+
+    private fun readLineBytes(input: BufferedInputStream): ByteArray? {
+        val out = java.io.ByteArrayOutputStream(64)
+        while (out.size() < 16_384) {
+            val b = input.read()
+            if (b == -1) return null
+            out.write(b)
+            if (b == '\\n'.code) return out.toByteArray()
+        }
+        return null
     }
 }
 `,
@@ -1059,17 +1330,13 @@ object SocketRelay {
       path: `${base}/proxy/HttpProxyServer.kt`,
       language: 'kotlin',
       category: 'kotlin',
-      description: 'HTTP/HTTPS proxy with its own SupervisorJob coroutine scope, full socket tracking, and guaranteed close on stop.',
+      description: 'High-throughput HTTP/HTTPS proxy: bounded ThreadPoolExecutor (8–64), TCP_NODELAY, 64 KB buffers, DNS cache, HTTP/1.1 keep-alive upstream reuse, no read timeout on CONNECT, SO_REUSEADDR, and zero hot-path logging.',
       content: `package ${pkg}.proxy
 
+import ${pkg}.core.DnsCache
 import ${pkg}.core.SessionLogger
 import ${pkg}.core.TrafficMeter
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
+import ${pkg}.model.ServerKind
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
@@ -1078,7 +1345,13 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
 import java.util.Base64
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class HttpProxyServer(
     val bindAddress: String = "0.0.0.0",
@@ -1089,8 +1362,9 @@ class HttpProxyServer(
     private val meter: TrafficMeter,
     private val logger: SessionLogger
 ) {
-    private var serverScope: CoroutineScope? = null
     private var serverSocket: ServerSocket? = null
+    private var acceptThread: Thread? = null
+    private var workerPool: ThreadPoolExecutor? = null
     private val openSockets = ConcurrentHashMap.newKeySet<Socket>()
 
     @Volatile
@@ -1099,26 +1373,47 @@ class HttpProxyServer(
 
     fun start() {
         stop()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val socket = ServerSocket().apply {
             reuseAddress = true
-            bind(InetSocketAddress(InetAddress.getByName(bindAddress), port), 64)
+            receiveBufferSize = SocketRelay.SOCKET_BUFFER_SIZE
+            bind(InetSocketAddress(InetAddress.getByName(bindAddress), port), 128)
         }
-        serverScope = scope
-        serverSocket = socket
-        isRunning = true
-        logger.info("HTTP", "Listening on $bindAddress:$port (auth=\${if (authEnabled) "on" else "off"})")
+        val counter = AtomicInteger(1)
+        val pool = ThreadPoolExecutor(
+            8,
+            64,
+            60L,
+            TimeUnit.SECONDS,
+            ArrayBlockingQueue(128),
+            ThreadFactory { r ->
+                Thread(r, "http-worker-\${counter.getAndIncrement()}").apply { isDaemon = true }
+            },
+            ThreadPoolExecutor.AbortPolicy()
+        )
 
-        scope.launch {
-            while (isActive && !socket.isClosed) {
+        serverSocket = socket
+        workerPool = pool
+        isRunning = true
+        logger.info("HTTP", "Listening on $bindAddress:$port (auth=\${if (authEnabled) "on" else "off"}, 64KB, TCP_NODELAY)")
+
+        acceptThread = Thread({
+            while (isRunning && !socket.isClosed) {
                 val client = try {
                     socket.accept()
                 } catch (_: Exception) {
                     break
                 }
                 openSockets.add(client)
-                launch { handleClient(client) }
+                try {
+                    pool.execute { handleClient(client) }
+                } catch (_: RejectedExecutionException) {
+                    openSockets.remove(client)
+                    runCatching { client.close() }
+                }
             }
+        }, "http-accept").apply {
+            isDaemon = true
+            start()
         }
     }
 
@@ -1129,64 +1424,73 @@ class HttpProxyServer(
         serverSocket = null
         openSockets.forEach { sock -> runCatching { sock.close() } }
         openSockets.clear()
-        serverScope?.cancel()
-        serverScope = null
+        workerPool?.shutdownNow()
+        workerPool = null
+        acceptThread?.interrupt()
+        acceptThread = null
         if (wasOpen) {
             logger.info("HTTP", "Stopped and closed all sockets on port $port")
         }
     }
 
-    private suspend fun handleClient(client: Socket) {
+    private fun handleClient(client: Socket) {
         meter.onConnectionOpened()
-        client.soTimeout = 60_000
+        SocketRelay.tuneSocket(client, KEEP_ALIVE_TIMEOUT_MS)
+
+        var upstreamSocket: Socket? = null
+        var upstreamHost: String? = null
+        var upstreamPort = -1
+        var upstreamIn: BufferedInputStream? = null
+
         try {
-            val input = BufferedInputStream(client.getInputStream())
-            val output = client.getOutputStream()
+            val clientIn = BufferedInputStream(client.getInputStream(), SocketRelay.BUFFER_SIZE)
+            val clientOut = client.getOutputStream()
 
-            val headerBytes = readHeaders(input) ?: return
-            val headerText = headerBytes.toString(Charsets.ISO_8859_1)
-            val lines = headerText.split("\\r\\n").filter { it.isNotEmpty() }
-            if (lines.isEmpty()) return
+            while (isRunning && !client.isClosed) {
+                val headerBytes = readHeaders(clientIn) ?: return
+                val headerText = headerBytes.toString(Charsets.ISO_8859_1)
+                val lines = headerText.split("\\r\\n").filter { it.isNotEmpty() }
+                if (lines.isEmpty()) return
 
-            val parts = lines.first().split(" ")
-            if (parts.size < 3) return
-            val method = parts[0].uppercase()
-            val target = parts[1]
-            val version = parts[2]
-            val headers = parseHeaders(lines.drop(1))
+                val parts = lines.first().split(" ")
+                if (parts.size < 3) return
+                val method = parts[0].uppercase()
+                val target = parts[1]
+                val version = parts[2]
+                val headers = parseHeaders(lines.drop(1))
 
-            if (authEnabled && !isAuthorized(headers["proxy-authorization"], username, password)) {
-                val resp = (
-                    "HTTP/1.1 407 Proxy Authentication Required\\r\\n" +
-                        "Proxy-Authenticate: Basic realm=\\"ProxyRelay\\"\\r\\n" +
-                        "Connection: close\\r\\n" +
-                        "Content-Length: 0\\r\\n\\r\\n"
-                    ).toByteArray(Charsets.ISO_8859_1)
-                output.write(resp)
-                output.flush()
-                logger.warn("HTTP", "407 auth rejected from \${client.inetAddress.hostAddress}")
-                return
-            }
-
-            if (method == "CONNECT") {
-                val (host, targetPort) = parseConnectTarget(target) ?: return
-                val remote = Socket()
-                openSockets.add(remote)
-                try {
-                    remote.connect(InetSocketAddress(host, targetPort), 15_000)
-                    remote.soTimeout = 60_000
-                    val ok = "HTTP/1.1 200 Connection Established\\r\\n\\r\\n"
-                        .toByteArray(Charsets.ISO_8859_1)
-                    output.write(ok)
-                    output.flush()
-                    meter.addReceived(ok.size.toLong())
-                    logger.info("HTTP", "CONNECT $host:$targetPort")
-                    SocketRelay.relay(client, remote, meter)
-                } finally {
-                    openSockets.remove(remote)
-                    runCatching { remote.close() }
+                if (authEnabled && !isAuthorized(headers["proxy-authorization"], username, password)) {
+                    val resp = (
+                        "HTTP/1.1 407 Proxy Authentication Required\\r\\n" +
+                            "Proxy-Authenticate: Basic realm=\\"ProxyRelay\\"\\r\\n" +
+                            "Connection: close\\r\\n" +
+                            "Content-Length: 0\\r\\n\\r\\n"
+                        ).toByteArray(Charsets.ISO_8859_1)
+                    clientOut.write(resp)
+                    logger.warn("HTTP", "407 auth rejected from \${client.inetAddress?.hostAddress ?: "client"}")
+                    return
                 }
-            } else {
+
+                if (method == "CONNECT") {
+                    // Close any pooled plain HTTP upstream before switching to raw tunnel
+                    closeUpstream(upstreamSocket)
+                    upstreamSocket = null
+
+                    val (host, targetPort) = parseConnectTarget(target) ?: return
+                    val remote = openUpstream(host, targetPort, readTimeoutMs = 0)
+                    try {
+                        val ok = "HTTP/1.1 200 Connection Established\\r\\n\\r\\n"
+                            .toByteArray(Charsets.ISO_8859_1)
+                        clientOut.write(ok)
+                        meter.addReceived(ServerKind.HTTP, ok.size.toLong())
+                        // Simultaneous bidirectional copy with no read timeout
+                        SocketRelay.relay(client, remote, meter, ServerKind.HTTP)
+                    } finally {
+                        closeUpstream(remote)
+                    }
+                    return
+                }
+
                 val uri = runCatching { URI(target) }.getOrNull()
                 val hostHeader = headers["host"]
                 val host = uri?.host ?: hostHeader?.substringBefore(":") ?: return
@@ -1198,47 +1502,122 @@ class HttpProxyServer(
                 }
                 val originPath = buildOriginPath(uri, target)
 
-                val remote = Socket()
-                openSockets.add(remote)
-                try {
-                    remote.connect(InetSocketAddress(host, targetPort), 15_000)
-                    remote.soTimeout = 60_000
-                    val remoteOut = remote.getOutputStream()
+                val clientConnHeader = (headers["proxy-connection"] ?: headers["connection"] ?: "").lowercase()
+                val clientWantsKeepAlive = if (version.endsWith("1.1")) {
+                    !clientConnHeader.contains("close")
+                } else {
+                    clientConnHeader.contains("keep-alive")
+                }
 
-                    val forwardedHeaders = StringBuilder()
-                    forwardedHeaders.append("$method $originPath $version\\r\\n")
+                // Reuse existing upstream socket when host & port match
+                if (upstreamSocket == null || upstreamSocket.isClosed || upstreamHost != host || upstreamPort != targetPort) {
+                    closeUpstream(upstreamSocket)
+                    upstreamSocket = openUpstream(host, targetPort, readTimeoutMs = KEEP_ALIVE_TIMEOUT_MS)
+                    upstreamHost = host
+                    upstreamPort = targetPort
+                    upstreamIn = BufferedInputStream(upstreamSocket.getInputStream(), SocketRelay.BUFFER_SIZE)
+                }
+
+                val remote = upstreamSocket
+                val remoteIn = upstreamIn!!
+                val remoteOut = remote.getOutputStream()
+
+                val reqHead = buildString {
+                    append("$method $originPath $version\\r\\n")
                     lines.drop(1).forEach { line ->
                         val lower = line.substringBefore(":").trim().lowercase()
                         if (lower != "proxy-authorization" && lower != "proxy-connection" && lower != "connection") {
-                            forwardedHeaders.append(line).append("\\r\\n")
+                            append(line).append("\\r\\n")
                         }
                     }
-                    forwardedHeaders.append("Connection: close\\r\\n\\r\\n")
-                    val headBytes = forwardedHeaders.toString().toByteArray(Charsets.ISO_8859_1)
-                    remoteOut.write(headBytes)
-                    remoteOut.flush()
-                    meter.addSent(headBytes.size.toLong())
+                    append(if (clientWantsKeepAlive) "Connection: keep-alive\\r\\n\\r\\n" else "Connection: close\\r\\n\\r\\n")
+                }.toByteArray(Charsets.ISO_8859_1)
 
-                    logger.info("HTTP", "$method $host:$targetPort$originPath")
-                    SocketRelay.relay(client, remote, meter)
-                } finally {
-                    openSockets.remove(remote)
-                    runCatching { remote.close() }
+                remoteOut.write(reqHead)
+                meter.addSent(ServerKind.HTTP, reqHead.size.toLong())
+
+                // Stream request body without buffering whole body
+                val reqTransfer = headers["transfer-encoding"]?.lowercase()
+                val reqContentLength = headers["content-length"]?.toLongOrNull() ?: 0L
+                val reqBodyOk = when {
+                    reqTransfer?.contains("chunked") == true ->
+                        SocketRelay.copyChunked(clientIn, remoteOut) { meter.addSent(ServerKind.HTTP, it) }
+                    reqContentLength > 0L ->
+                        SocketRelay.copyFixedLength(clientIn, remoteOut, reqContentLength) { meter.addSent(ServerKind.HTTP, it) }
+                    else -> true
                 }
+                if (!reqBodyOk) return
+
+                // Read and forward response headers
+                val respHeaderBytes = readHeaders(remoteIn) ?: return
+                val respHeaderText = respHeaderBytes.toString(Charsets.ISO_8859_1)
+                val respLines = respHeaderText.split("\\r\\n").filter { it.isNotEmpty() }
+                if (respLines.isEmpty()) return
+
+                val statusCode = respLines.first().split(" ").getOrNull(1)?.toIntOrNull() ?: 0
+                val respHeaders = parseHeaders(respLines.drop(1))
+                val respTransfer = respHeaders["transfer-encoding"]?.lowercase()
+                val respContentLength = respHeaders["content-length"]?.toLongOrNull()
+                val respConnHeader = (respHeaders["connection"] ?: "").lowercase()
+                val serverWantsClose = respConnHeader.contains("close")
+
+                clientOut.write(respHeaderBytes)
+                meter.addReceived(ServerKind.HTTP, respHeaderBytes.size.toLong())
+
+                val noBody = method == "HEAD" || statusCode in 100..199 || statusCode == 204 || statusCode == 304
+                val canKeepAlive: Boolean = when {
+                    noBody -> clientWantsKeepAlive && !serverWantsClose
+                    respTransfer?.contains("chunked") == true -> {
+                        val ok = SocketRelay.copyChunked(remoteIn, clientOut) { meter.addReceived(ServerKind.HTTP, it) }
+                        ok && clientWantsKeepAlive && !serverWantsClose
+                    }
+                    respContentLength != null -> {
+                        val ok = SocketRelay.copyFixedLength(remoteIn, clientOut, respContentLength) { meter.addReceived(ServerKind.HTTP, it) }
+                        ok && clientWantsKeepAlive && !serverWantsClose
+                    }
+                    else -> {
+                        // Close-delimited response: stream remaining bytes directly and close
+                        SocketRelay.copyStream(remoteIn, clientOut) { meter.addReceived(ServerKind.HTTP, it) }
+                        false
+                    }
+                }
+
+                if (!canKeepAlive) return
             }
-        } catch (e: Exception) {
-            if (isRunning) {
-                logger.warn("HTTP", e.message ?: "Connection error")
-            }
+        } catch (_: Exception) {
+            // Normal disconnect/timeout; avoid flooding session log on hot path
         } finally {
+            closeUpstream(upstreamSocket)
             openSockets.remove(client)
             runCatching { client.close() }
             meter.onConnectionClosed()
         }
     }
 
+    private fun openUpstream(host: String, port: Int, readTimeoutMs: Int): Socket {
+        val resolved = DnsCache.resolve(host)
+        val remote = Socket()
+        openSockets.add(remote)
+        SocketRelay.tuneSocket(remote, readTimeoutMs)
+        try {
+            remote.connect(InetSocketAddress(resolved, port), CONNECT_TIMEOUT_MS)
+            SocketRelay.tuneSocket(remote, readTimeoutMs)
+            return remote
+        } catch (e: Exception) {
+            openSockets.remove(remote)
+            runCatching { remote.close() }
+            throw e
+        }
+    }
+
+    private fun closeUpstream(socket: Socket?) {
+        if (socket == null) return
+        openSockets.remove(socket)
+        runCatching { socket.close() }
+    }
+
     private fun readHeaders(input: BufferedInputStream): ByteArray? {
-        val out = ByteArrayOutputStream()
+        val out = ByteArrayOutputStream(512)
         var state = 0
         while (out.size() < 32_768) {
             val b = input.read()
@@ -1256,6 +1635,9 @@ class HttpProxyServer(
     }
 
     companion object {
+        private const val CONNECT_TIMEOUT_MS = 15_000
+        private const val KEEP_ALIVE_TIMEOUT_MS = 60_000
+
         fun parseHeaders(headerLines: List<String>): Map<String, String> {
             val map = mutableMapOf<String, String>()
             for (line in headerLines) {
@@ -1303,24 +1685,26 @@ class HttpProxyServer(
       path: `${base}/proxy/SocksProxyServer.kt`,
       language: 'kotlin',
       category: 'kotlin',
-      description: 'SOCKS5/4 proxy with its own SupervisorJob coroutine scope, full socket tracking, and guaranteed close on stop.',
+      description: 'High-throughput SOCKS5/4 proxy: bounded ThreadPoolExecutor (8–64), TCP_NODELAY, 64 KB buffers, DNS cache, no read timeout on tunnels, SO_REUSEADDR, and deterministic socket close.',
       content: `package ${pkg}.proxy
 
+import ${pkg}.core.DnsCache
 import ${pkg}.core.SessionLogger
 import ${pkg}.core.TrafficMeter
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
+import ${pkg}.model.ServerKind
 import java.io.DataInputStream
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class SocksProxyServer(
     val bindAddress: String = "0.0.0.0",
@@ -1331,8 +1715,9 @@ class SocksProxyServer(
     private val meter: TrafficMeter,
     private val logger: SessionLogger
 ) {
-    private var serverScope: CoroutineScope? = null
     private var serverSocket: ServerSocket? = null
+    private var acceptThread: Thread? = null
+    private var workerPool: ThreadPoolExecutor? = null
     private val openSockets = ConcurrentHashMap.newKeySet<Socket>()
 
     @Volatile
@@ -1341,26 +1726,47 @@ class SocksProxyServer(
 
     fun start() {
         stop()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val socket = ServerSocket().apply {
             reuseAddress = true
-            bind(InetSocketAddress(InetAddress.getByName(bindAddress), port), 64)
+            receiveBufferSize = SocketRelay.SOCKET_BUFFER_SIZE
+            bind(InetSocketAddress(InetAddress.getByName(bindAddress), port), 128)
         }
-        serverScope = scope
-        serverSocket = socket
-        isRunning = true
-        logger.info("SOCKS", "Listening on $bindAddress:$port (v5+v4 fallback, auth=\${if (authEnabled) "on" else "off"})")
+        val counter = AtomicInteger(1)
+        val pool = ThreadPoolExecutor(
+            8,
+            64,
+            60L,
+            TimeUnit.SECONDS,
+            ArrayBlockingQueue(128),
+            ThreadFactory { r ->
+                Thread(r, "socks-worker-\${counter.getAndIncrement()}").apply { isDaemon = true }
+            },
+            ThreadPoolExecutor.AbortPolicy()
+        )
 
-        scope.launch {
-            while (isActive && !socket.isClosed) {
+        serverSocket = socket
+        workerPool = pool
+        isRunning = true
+        logger.info("SOCKS", "Listening on $bindAddress:$port (v5+v4, auth=\${if (authEnabled) "on" else "off"}, 64KB, TCP_NODELAY)")
+
+        acceptThread = Thread({
+            while (isRunning && !socket.isClosed) {
                 val client = try {
                     socket.accept()
                 } catch (_: Exception) {
                     break
                 }
                 openSockets.add(client)
-                launch { handleClient(client) }
+                try {
+                    pool.execute { handleClient(client) }
+                } catch (_: RejectedExecutionException) {
+                    openSockets.remove(client)
+                    runCatching { client.close() }
+                }
             }
+        }, "socks-accept").apply {
+            isDaemon = true
+            start()
         }
     }
 
@@ -1371,16 +1777,18 @@ class SocksProxyServer(
         serverSocket = null
         openSockets.forEach { sock -> runCatching { sock.close() } }
         openSockets.clear()
-        serverScope?.cancel()
-        serverScope = null
+        workerPool?.shutdownNow()
+        workerPool = null
+        acceptThread?.interrupt()
+        acceptThread = null
         if (wasOpen) {
             logger.info("SOCKS", "Stopped and closed all sockets on port $port")
         }
     }
 
-    private suspend fun handleClient(client: Socket) {
+    private fun handleClient(client: Socket) {
         meter.onConnectionOpened()
-        client.soTimeout = 60_000
+        SocketRelay.tuneSocket(client, HANDSHAKE_TIMEOUT_MS)
         try {
             val input = DataInputStream(client.getInputStream())
             val output = client.getOutputStream()
@@ -1391,10 +1799,8 @@ class SocksProxyServer(
                 SOCKS4_VERSION -> handleSocks4(client, input, output)
                 else -> logger.warn("SOCKS", "Unsupported SOCKS version: $version")
             }
-        } catch (e: Exception) {
-            if (isRunning) {
-                logger.warn("SOCKS", e.message ?: "SOCKS session error")
-            }
+        } catch (_: Exception) {
+            // Avoid hot-path logging overhead on normal disconnects
         } finally {
             openSockets.remove(client)
             runCatching { client.close() }
@@ -1402,7 +1808,7 @@ class SocksProxyServer(
         }
     }
 
-    private suspend fun handleSocks5(client: Socket, input: DataInputStream, output: OutputStream) {
+    private fun handleSocks5(client: Socket, input: DataInputStream, output: OutputStream) {
         val methodCount = input.readUnsignedByte()
         val methods = ByteArray(methodCount)
         input.readFully(methods)
@@ -1410,13 +1816,10 @@ class SocksProxyServer(
         val requiredMethod = if (authEnabled) METHOD_USER_PASS else METHOD_NO_AUTH
         if (!methods.contains(requiredMethod)) {
             output.write(byteArrayOf(SOCKS5_VERSION.toByte(), METHOD_NO_ACCEPTABLE))
-            output.flush()
-            logger.warn("SOCKS", "No acceptable auth method from \${client.inetAddress.hostAddress}")
             return
         }
 
         output.write(byteArrayOf(SOCKS5_VERSION.toByte(), requiredMethod))
-        output.flush()
 
         if (authEnabled) {
             val authVer = input.readUnsignedByte()
@@ -1431,7 +1834,6 @@ class SocksProxyServer(
             val pass = String(pBytes, Charsets.UTF_8)
             val ok = authVer == 0x01 && user == username && pass == password
             output.write(byteArrayOf(0x01, if (ok) 0x00 else 0x01))
-            output.flush()
             if (!ok) {
                 logger.warn("SOCKS", "SOCKS5 auth failed for user '$user'")
                 return
@@ -1447,22 +1849,22 @@ class SocksProxyServer(
             return
         }
 
-        val host = when (atyp) {
+        val resolvedAddress: InetAddress = when (atyp) {
             ATYP_IPV4 -> {
                 val addr = ByteArray(4)
                 input.readFully(addr)
-                InetAddress.getByAddress(addr).hostAddress ?: return
+                InetAddress.getByAddress(addr)
             }
             ATYP_DOMAIN -> {
                 val len = input.readUnsignedByte()
                 val domainBytes = ByteArray(len)
                 input.readFully(domainBytes)
-                String(domainBytes, Charsets.UTF_8)
+                DnsCache.resolve(String(domainBytes, Charsets.UTF_8))
             }
             ATYP_IPV6 -> {
                 val addr = ByteArray(16)
                 input.readFully(addr)
-                InetAddress.getByAddress(addr).hostAddress ?: return
+                InetAddress.getByAddress(addr)
             }
             else -> {
                 sendSocks5Reply(output, 0x08)
@@ -1473,12 +1875,13 @@ class SocksProxyServer(
 
         val remote = Socket()
         openSockets.add(remote)
+        SocketRelay.tuneSocket(remote, 0)
         try {
-            remote.connect(InetSocketAddress(host, targetPort), 15_000)
-            remote.soTimeout = 60_000
+            remote.connect(InetSocketAddress(resolvedAddress, targetPort), CONNECT_TIMEOUT_MS)
+            SocketRelay.tuneSocket(remote, 0)
             sendSocks5Reply(output, 0x00)
-            logger.info("SOCKS", "SOCKS5 CONNECT $host:$targetPort")
-            SocketRelay.relay(client, remote, meter)
+            // Simultaneous bidirectional copy with no read timeout
+            SocketRelay.relay(client, remote, meter, ServerKind.SOCKS)
         } catch (e: Exception) {
             runCatching { sendSocks5Reply(output, 0x04) }
             throw e
@@ -1488,10 +1891,9 @@ class SocksProxyServer(
         }
     }
 
-    private suspend fun handleSocks4(client: Socket, input: DataInputStream, output: OutputStream) {
+    private fun handleSocks4(client: Socket, input: DataInputStream, output: OutputStream) {
         if (authEnabled) {
             output.write(byteArrayOf(0x00, 0x5B, 0, 0, 0, 0, 0, 0))
-            output.flush()
             logger.warn("SOCKS", "Rejected SOCKS4 client because SOCKS auth is enabled")
             return
         }
@@ -1504,27 +1906,26 @@ class SocksProxyServer(
 
         if (cmd != CMD_CONNECT) {
             output.write(byteArrayOf(0x00, 0x5B, 0, 0, 0, 0, 0, 0))
-            output.flush()
             return
         }
 
         val isSocks4a = ipBytes[0].toInt() == 0 && ipBytes[1].toInt() == 0 &&
             ipBytes[2].toInt() == 0 && ipBytes[3].toInt() != 0
-        val host = if (isSocks4a) {
-            readNullTerminatedString(input)
+        val resolvedAddress = if (isSocks4a) {
+            DnsCache.resolve(readNullTerminatedString(input))
         } else {
-            InetAddress.getByAddress(ipBytes).hostAddress ?: return
+            InetAddress.getByAddress(ipBytes)
         }
 
         val remote = Socket()
         openSockets.add(remote)
+        SocketRelay.tuneSocket(remote, 0)
         try {
-            remote.connect(InetSocketAddress(host, targetPort), 15_000)
-            remote.soTimeout = 60_000
+            remote.connect(InetSocketAddress(resolvedAddress, targetPort), CONNECT_TIMEOUT_MS)
+            SocketRelay.tuneSocket(remote, 0)
             output.write(byteArrayOf(0x00, 0x5A, 0, 0, 0, 0, 0, 0))
-            output.flush()
-            logger.info("SOCKS", "SOCKS4 CONNECT $host:$targetPort")
-            SocketRelay.relay(client, remote, meter)
+            // Simultaneous bidirectional copy with no read timeout
+            SocketRelay.relay(client, remote, meter, ServerKind.SOCKS)
         } catch (e: Exception) {
             runCatching { output.write(byteArrayOf(0x00, 0x5B, 0, 0, 0, 0, 0, 0)) }
             throw e
@@ -1554,10 +1955,12 @@ class SocksProxyServer(
             0, 0
         )
         output.write(reply)
-        output.flush()
     }
 
     companion object {
+        private const val CONNECT_TIMEOUT_MS = 15_000
+        private const val HANDSHAKE_TIMEOUT_MS = 15_000
+
         const val SOCKS5_VERSION = 0x05
         const val SOCKS4_VERSION = 0x04
         const val CMD_CONNECT = 0x01
@@ -1579,24 +1982,25 @@ class SocksProxyServer(
       path: `${base}/proxy/PacHttpServer.kt`,
       language: 'kotlin',
       category: 'kotlin',
-      description: 'PAC HTTP server with its own SupervisorJob coroutine scope, full socket tracking, and guaranteed close on stop.',
+      description: 'PAC HTTP server with bounded ThreadPoolExecutor, SO_REUSEADDR, TCP_NODELAY, 64 KB buffers, per-server metering, and instant deterministic socket close.',
       content: `package ${pkg}.proxy
 
 import ${pkg}.core.SessionLogger
 import ${pkg}.core.TrafficMeter
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
+import ${pkg}.model.ServerKind
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class PacHttpServer(
     val bindAddress: String = "0.0.0.0",
@@ -1609,8 +2013,9 @@ class PacHttpServer(
     private val meter: TrafficMeter,
     private val logger: SessionLogger
 ) {
-    private var serverScope: CoroutineScope? = null
     private var serverSocket: ServerSocket? = null
+    private var acceptThread: Thread? = null
+    private var workerPool: ThreadPoolExecutor? = null
     private val openSockets = ConcurrentHashMap.newKeySet<Socket>()
 
     @Volatile
@@ -1619,26 +2024,46 @@ class PacHttpServer(
 
     fun start() {
         stop()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val socket = ServerSocket().apply {
             reuseAddress = true
-            bind(InetSocketAddress(InetAddress.getByName(bindAddress), port), 32)
+            receiveBufferSize = SocketRelay.SOCKET_BUFFER_SIZE
+            bind(InetSocketAddress(InetAddress.getByName(bindAddress), port), 64)
         }
-        serverScope = scope
+        val counter = AtomicInteger(1)
+        val pool = ThreadPoolExecutor(
+            2,
+            16,
+            60L,
+            TimeUnit.SECONDS,
+            ArrayBlockingQueue(64),
+            ThreadFactory { r ->
+                Thread(r, "pac-worker-\${counter.getAndIncrement()}").apply { isDaemon = true }
+            },
+            ThreadPoolExecutor.AbortPolicy()
+        )
         serverSocket = socket
+        workerPool = pool
         isRunning = true
         logger.info("PAC", "Listening on $bindAddress:$port (/proxy.pac & /setup, auth=\${if (authEnabled) "on" else "off"})")
 
-        scope.launch {
-            while (isActive && !socket.isClosed) {
+        acceptThread = Thread({
+            while (isRunning && !socket.isClosed) {
                 val client = try {
                     socket.accept()
                 } catch (_: Exception) {
                     break
                 }
                 openSockets.add(client)
-                launch { handleClient(client) }
+                try {
+                    pool.execute { handleClient(client) }
+                } catch (_: RejectedExecutionException) {
+                    openSockets.remove(client)
+                    runCatching { client.close() }
+                }
             }
+        }, "pac-accept").apply {
+            isDaemon = true
+            start()
         }
     }
 
@@ -1649,8 +2074,10 @@ class PacHttpServer(
         serverSocket = null
         openSockets.forEach { sock -> runCatching { sock.close() } }
         openSockets.clear()
-        serverScope?.cancel()
-        serverScope = null
+        workerPool?.shutdownNow()
+        workerPool = null
+        acceptThread?.interrupt()
+        acceptThread = null
         if (wasOpen) {
             logger.info("PAC", "Stopped and closed all sockets on port $port")
         }
@@ -1658,15 +2085,17 @@ class PacHttpServer(
 
     private fun handleClient(client: Socket) {
         meter.onConnectionOpened()
+        SocketRelay.tuneSocket(client, 10_000)
         try {
-            client.soTimeout = 10_000
             val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.ISO_8859_1))
             val requestLine = reader.readLine() ?: return
+            meter.addSent(ServerKind.PAC, requestLine.length.toLong())
             var hostHeader: String? = null
             var authHeader: String? = null
             while (true) {
                 val line = reader.readLine() ?: break
                 if (line.isEmpty()) break
+                meter.addSent(ServerKind.PAC, line.length.toLong())
                 if (line.startsWith("Host:", ignoreCase = true)) {
                     hostHeader = line.substring(5).trim().substringBefore(":")
                 } else if (line.startsWith("Authorization:", ignoreCase = true)) {
@@ -1681,7 +2110,6 @@ class PacHttpServer(
                     "Connection: close\\r\\n\\r\\n"
                 val out = unauth.toByteArray(Charsets.ISO_8859_1)
                 client.getOutputStream().write(out)
-                client.getOutputStream().flush()
                 logger.warn("PAC", "401 auth rejected")
                 return
             }
@@ -1714,13 +2142,9 @@ class PacHttpServer(
 
             val bytes = response.toByteArray(Charsets.UTF_8)
             client.getOutputStream().write(bytes)
-            client.getOutputStream().flush()
-            meter.addReceived(bytes.size.toLong())
-            logger.info("PAC", "Served $path ($proxyHost -> HTTP :$httpPort)")
-        } catch (e: Exception) {
-            if (isRunning) {
-                logger.warn("PAC", e.message ?: "PAC request error")
-            }
+            meter.addReceived(ServerKind.PAC, bytes.size.toLong())
+        } catch (_: Exception) {
+            // Normal disconnect
         } finally {
             openSockets.remove(client)
             runCatching { client.close() }
@@ -1787,7 +2211,7 @@ class PacHttpServer(
   h2{font-size:16px;margin:0 0 6px}
   .row{display:flex;gap:8px;align-items:center;margin:10px 0}
   code{flex:1;background:#F1F5F9;padding:8px 10px;border-radius:8px;font-family:ui-monospace,monospace;font-size:13px;word-break:break-all}
-  button{background:#2563EB;color:#fff;border:0;border-radius:8px;padding:8px 14px;font-weight:600;font-size:13px;cursor:pointer}
+  button{background:#00C5D8;color:#fff;border:0;border-radius:8px;padding:8px 14px;font-weight:600;font-size:13px;cursor:pointer}
   button:active{opacity:.85}
   .hint{font-size:12px;color:#475569;margin:8px 0 0}
   .grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
@@ -2175,11 +2599,13 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import ${pkg}.ProxyRelayApp
 import ${pkg}.R
 import ${pkg}.core.LatinDigits
@@ -2640,8 +3066,11 @@ class ProxyForegroundService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
+        val largeIcon = BitmapFactory.decodeResource(resources, R.drawable.ic_notification_large)
         return NotificationCompat.Builder(this, ProxyRelayApp.CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_proxy)
+            .setLargeIcon(largeIcon)
+            .setColor(ContextCompat.getColor(this, R.color.brand_primary))
             .setContentTitle(getString(R.string.notification_title))
             .setContentText(contentText)
             .setOngoing(true)

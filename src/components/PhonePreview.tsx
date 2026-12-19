@@ -154,6 +154,9 @@ export function PhonePreview({ config }: PhonePreviewProps) {
   const [maxRecv, setMaxRecv] = useState(52_400);
   const [activeConns, setActiveConns] = useState(3);
   const [recentConns, setRecentConns] = useState(28);
+  const [httpTraffic, setHttpTraffic] = useState({ inBps: 0, outBps: 0 });
+  const [socksTraffic, setSocksTraffic] = useState({ inBps: 0, outBps: 0 });
+  const [pacTraffic, setPacTraffic] = useState({ inBps: 0, outBps: 0 });
 
   const [logs, setLogs] = useState<LogEntry[]>([
     {
@@ -234,24 +237,38 @@ export function PhonePreview({ config }: PhonePreviewProps) {
     const id = window.setInterval(() => {
       if (!anyRunning) {
         setSamples((prev) => [...prev.slice(-23), { sentBps: 0, recvBps: 0 }]);
+        setHttpTraffic({ inBps: 0, outBps: 0 });
+        setSocksTraffic({ inBps: 0, outBps: 0 });
+        setPacTraffic({ inBps: 0, outBps: 0 });
         setActiveConns(0);
         return;
       }
 
-      const multiplier =
+      const httpIn = httpSrv.status === 'running' ? Math.round(900 + Math.random() * 5400) : 0;
+      const httpOut = httpSrv.status === 'running' ? Math.round(2800 + Math.random() * 21000) : 0;
+      const socksIn = socksSrv.status === 'running' ? Math.round(600 + Math.random() * 3800) : 0;
+      const socksOut = socksSrv.status === 'running' ? Math.round(1800 + Math.random() * 14500) : 0;
+      const pacIn = pacSrv.status === 'running' ? Math.round(80 + Math.random() * 260) : 0;
+      const pacOut = pacSrv.status === 'running' ? Math.round(180 + Math.random() * 680) : 0;
+
+      setHttpTraffic({ inBps: httpIn, outBps: httpOut });
+      setSocksTraffic({ inBps: socksIn, outBps: socksOut });
+      setPacTraffic({ inBps: pacIn, outBps: pacOut });
+
+      const sentNow = httpIn + socksIn + pacIn;
+      const recvNow = httpOut + socksOut + pacOut;
+
+      const activeMultiplier =
         (httpSrv.status === 'running' ? 1 : 0) +
         (socksSrv.status === 'running' ? 0.7 : 0) +
         (pacSrv.status === 'running' ? 0.15 : 0);
-
-      const sentNow = Math.round((800 + Math.random() * 6800) * multiplier);
-      const recvNow = Math.round((2400 + Math.random() * 24000) * multiplier);
 
       setSamples((prev) => [...prev.slice(-23), { sentBps: sentNow, recvBps: recvNow }]);
       setTotalSent((t) => t + sentNow);
       setTotalRecv((t) => t + recvNow);
       setMaxSent((m) => Math.max(m, sentNow));
       setMaxRecv((m) => Math.max(m, recvNow));
-      setActiveConns(Math.max(1, Math.round(multiplier * (1 + Math.random() * 3))));
+      setActiveConns(Math.max(1, Math.round(activeMultiplier * (1 + Math.random() * 3))));
       if (Math.random() > 0.55) {
         setRecentConns((r) => r + 1);
       }
@@ -807,6 +824,66 @@ export function PhonePreview({ config }: PhonePreviewProps) {
           </div>
         </div>
 
+        {/* Brand Identity & Launcher Icons Preview */}
+        <div className="rounded-xl border border-[#E2E8F0] bg-white p-5">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-[#0F172A]">App Identity &amp; Icons</h2>
+            <span className="font-mono text-[11px] text-[#64748B]">#00C5D8 · #4338CA</span>
+          </div>
+
+          <div className="mt-3.5 grid grid-cols-4 gap-3 text-center">
+            <div className="flex flex-col items-center gap-1.5">
+              <img
+                src="/assets/brand/mipmap-xxxhdpi/ic_launcher.png"
+                alt="Adaptive launcher icon"
+                className="h-12 w-12 rounded-xl shadow-xs"
+              />
+              <span className="text-[10px] text-[#475569]">Adaptive</span>
+            </div>
+            <div className="flex flex-col items-center gap-1.5">
+              <img
+                src="/assets/brand/mipmap-xxxhdpi/ic_launcher_round.png"
+                alt="Round launcher icon"
+                className="h-12 w-12 rounded-full shadow-xs"
+              />
+              <span className="text-[10px] text-[#475569]">Round</span>
+            </div>
+            <div className="flex flex-col items-center gap-1.5">
+              <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[#334155]">
+                <img
+                  src="/assets/brand/drawable-nodpi/ic_launcher_monochrome.png"
+                  alt="Monochrome themed icon"
+                  className="h-11 w-11 object-contain"
+                />
+              </div>
+              <span className="text-[10px] text-[#475569]">Themed</span>
+            </div>
+            <div className="flex flex-col items-center gap-1.5">
+              <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[#00C5D8]">
+                <img
+                  src="/assets/brand/drawable-nodpi/ic_splash_logo.png"
+                  alt="SplashScreen centered mark"
+                  className="h-10 w-10 object-contain"
+                />
+              </div>
+              <span className="text-[10px] text-[#475569]">Splash</span>
+            </div>
+          </div>
+
+          <div className="mt-3.5 flex items-center justify-between border-t border-[#F1F5F9] pt-3 text-[11px] text-[#475569]">
+            <div className="flex items-center gap-2">
+              <span className="inline-block h-3.5 w-3.5 rounded border border-[#E2E8F0] bg-[#00C5D8]" />
+              <span className="font-mono">#00C5D8</span>
+              <span className="text-[#94A3B8]">Primary</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="inline-block h-3.5 w-3.5 rounded border border-[#E2E8F0] bg-[#4338CA]" />
+              <span className="font-mono">#4338CA</span>
+              <span className="text-[#94A3B8]">Accent</span>
+            </div>
+          </div>
+        </div>
+
         {/* Ongoing Foreground Notification Preview */}
         <div className="rounded-xl border border-[#E2E8F0] bg-white p-5">
           <div className="flex items-center justify-between">
@@ -817,15 +894,29 @@ export function PhonePreview({ config }: PhonePreviewProps) {
           {anyRunning ? (
             <div className="mt-3 rounded-lg border border-[#E2E8F0] bg-[#F7F8FA] p-3.5">
               <div className="flex items-start justify-between gap-3">
-                <div>
-                  <div className="text-xs font-medium text-[#0F172A]">
-                    {config.appName || 'ProxyRelay'} is running
-                  </div>
-                  <div className="mt-0.5 font-mono text-xs tabular-nums text-[#475569]">
-                    {primaryIp} · {activePortsLabel}
-                  </div>
-                  <div className="mt-1 text-[11px] text-[#64748B]">
-                    PARTIAL_WAKE_LOCK: Held · Outbound: {hasVpn ? 'tun0 (VPN)' : 'direct'}
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <img
+                    src="/assets/brand/drawable-nodpi/ic_notification_large.png"
+                    alt="Notification large icon"
+                    className="mt-0.5 h-8 w-8 rounded-full shrink-0"
+                  />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-[#0F172A]">
+                      <span className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-sm bg-[#00C5D8]">
+                        <img
+                          src="/assets/brand/drawable-xxxhdpi/ic_stat_proxy.png"
+                          alt="Small icon"
+                          className="h-2.5 w-2.5 object-contain"
+                        />
+                      </span>
+                      <span className="truncate">{config.appName || 'ProxyRelay'} is running</span>
+                    </div>
+                    <div className="mt-0.5 font-mono text-xs tabular-nums text-[#475569]">
+                      {primaryIp} · {activePortsLabel}
+                    </div>
+                    <div className="mt-1 text-[11px] text-[#64748B]">
+                      PARTIAL_WAKE_LOCK: Held · Outbound: {hasVpn ? 'tun0 (VPN)' : 'direct'}
+                    </div>
                   </div>
                 </div>
                 <button
@@ -1154,9 +1245,16 @@ export function PhonePreview({ config }: PhonePreviewProps) {
                 {/* MaterialToolbar */}
                 <div className="bg-white px-4 pt-2 pb-1">
                   <div className="flex items-center justify-between">
-                    <span className="font-display text-lg font-semibold text-[#0F172A]">
-                      {config.appName || 'ProxyRelay'}
-                    </span>
+                    <div className="flex items-center gap-2.5">
+                      <img
+                        src="/assets/brand/drawable-nodpi/ic_brand_mark.png"
+                        alt="ProxyRelay mark"
+                        className="h-6 w-6 rounded-md object-contain"
+                      />
+                      <span className="font-display text-lg font-semibold text-[#0F172A]">
+                        {config.appName || 'ProxyRelay'}
+                      </span>
+                    </div>
                     <span className="text-[11px] text-[#64748B]">
                       {anyRunning ? 'Active' : 'Stopped'}
                     </span>
@@ -1169,24 +1267,24 @@ export function PhonePreview({ config }: PhonePreviewProps) {
                     type="button"
                     onClick={() => setPhoneTab('server')}
                     className={`relative py-2.5 text-sm font-medium transition-colors cursor-pointer ${
-                      phoneTab === 'server' ? 'text-[#2563EB]' : 'text-[#475569]'
+                      phoneTab === 'server' ? 'text-[#4338CA]' : 'text-[#475569]'
                     }`}
                   >
                     Server
                     {phoneTab === 'server' && (
-                      <span className="absolute right-8 bottom-0 left-8 h-[2.5px] rounded-t bg-[#2563EB]" />
+                      <span className="absolute right-8 bottom-0 left-8 h-[2.5px] rounded-t bg-[#4338CA]" />
                     )}
                   </button>
                   <button
                     type="button"
                     onClick={() => setPhoneTab('client')}
                     className={`relative py-2.5 text-sm font-medium transition-colors cursor-pointer ${
-                      phoneTab === 'client' ? 'text-[#2563EB]' : 'text-[#475569]'
+                      phoneTab === 'client' ? 'text-[#4338CA]' : 'text-[#475569]'
                     }`}
                   >
                     Client
                     {phoneTab === 'client' && (
-                      <span className="absolute right-8 bottom-0 left-8 h-[2.5px] rounded-t bg-[#2563EB]" />
+                      <span className="absolute right-8 bottom-0 left-8 h-[2.5px] rounded-t bg-[#4338CA]" />
                     )}
                   </button>
                 </div>
@@ -1261,6 +1359,7 @@ export function PhonePreview({ config }: PhonePreviewProps) {
                         title="HTTP / HTTPS Proxy"
                         endpoint={`${httpSrv.bindIp}:${httpSrv.port}`}
                         state={httpSrv}
+                        traffic={httpTraffic}
                         showAuth
                         onEdit={() => openEditSheet('HTTP')}
                         onToggle={(checked) => validateAndToggle('HTTP', checked)}
@@ -1276,6 +1375,7 @@ export function PhonePreview({ config }: PhonePreviewProps) {
                         title="SOCKS5 / SOCKS4 Proxy"
                         endpoint={`${socksSrv.bindIp}:${socksSrv.port}`}
                         state={socksSrv}
+                        traffic={socksTraffic}
                         showAuth
                         onEdit={() => openEditSheet('SOCKS')}
                         onToggle={(checked) => validateAndToggle('SOCKS', checked)}
@@ -1291,6 +1391,7 @@ export function PhonePreview({ config }: PhonePreviewProps) {
                         title="PAC Auto-Config Server"
                         endpoint={`${pacSrv.bindIp}:${pacSrv.port}/proxy.pac`}
                         state={pacSrv}
+                        traffic={pacTraffic}
                         showAuth={false}
                         onEdit={() => openEditSheet('PAC')}
                         onToggle={(checked) => validateAndToggle('PAC', checked)}
@@ -1569,7 +1670,7 @@ export function PhonePreview({ config }: PhonePreviewProps) {
                       {/* Live Traffic & Sparkline */}
                       <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
                         <h3 className="text-xs font-semibold text-[#0F172A]">Live Traffic</h3>
-                        <div className="mt-2 space-y-1 font-mono text-[11px] tabular-nums">
+                        <div dir="ltr" className="mt-2 space-y-1 font-mono text-[11px] tabular-nums">
                           <div className="text-[#2563EB]">
                             Sent cur {formatBytes(currentSample.sentBps)}/s · max {formatBytes(maxSent)}/s · total {formatBytes(totalSent)}
                           </div>
@@ -1577,10 +1678,36 @@ export function PhonePreview({ config }: PhonePreviewProps) {
                             Recv cur {formatBytes(currentSample.recvBps)}/s · max {formatBytes(maxRecv)}/s · total {formatBytes(totalRecv)}
                           </div>
                         </div>
+                        <div
+                          dir="ltr"
+                          className="mt-2.5 rounded-lg bg-[#F1F5F9] px-2.5 py-2 font-mono text-[10px] leading-relaxed tabular-nums text-[#334155]"
+                        >
+                          <div>
+                            HTTP&nbsp;&nbsp;in {formatBytes(httpTraffic.inBps)}/s · out {formatBytes(httpTraffic.outBps)}/s
+                          </div>
+                          <div>
+                            SOCKS in {formatBytes(socksTraffic.inBps)}/s · out {formatBytes(socksTraffic.outBps)}/s
+                          </div>
+                          <div>
+                            PAC&nbsp;&nbsp;&nbsp;in {formatBytes(pacTraffic.inBps)}/s · out {formatBytes(pacTraffic.outBps)}/s
+                          </div>
+                        </div>
+                        <div className="mt-2.5 rounded-lg bg-[#F1F5F9] px-2.5 py-2">
+                          <div className="text-[11px] font-semibold text-[#0F172A]">
+                            Hotspot &amp; VPN Speed Tip
+                          </div>
+                          <p className="mt-0.5 text-[10px] leading-relaxed text-[#475569]">
+                            On a hotspot, 5 GHz gives far more throughput than 2.4 GHz. If speeds
+                            are still low, the VPN tunnel itself is often the real bottleneck.
+                          </p>
+                        </div>
                         <div className="mt-2.5">
                           <SparklineSvg samples={samples} />
                         </div>
-                        <div className="mt-2.5 border-t border-[#F1F5F9] pt-2 text-[11px] font-mono tabular-nums text-[#475569]">
+                        <div
+                          dir="ltr"
+                          className="mt-2.5 border-t border-[#F1F5F9] pt-2 text-[11px] font-mono tabular-nums text-[#475569]"
+                        >
                           Connections · Active: {activeConns} · Recent: {recentConns}
                         </div>
                       </div>
@@ -2115,6 +2242,7 @@ interface ServerCardProps {
   title: string;
   endpoint: string;
   state: ServerState;
+  traffic: { inBps: number; outBps: number };
   showAuth: boolean;
   onEdit: () => void;
   onToggle: (checked: boolean) => void;
@@ -2128,6 +2256,7 @@ function ServerCard({
   title,
   endpoint,
   state,
+  traffic,
   showAuth,
   onEdit,
   onToggle,
@@ -2187,6 +2316,12 @@ function ServerCard({
             {metaFlags.length > 0
               ? metaFlags.join(' · ')
               : 'Tap card to edit IP, Power save, Auto start, mDNS & auth'}
+          </div>
+          <div
+            dir="ltr"
+            className="mt-0.5 truncate font-mono text-[10px] tabular-nums text-[#475569]"
+          >
+            in {formatBytes(traffic.inBps)}/s · out {formatBytes(traffic.outBps)}/s
           </div>
         </div>
         <button

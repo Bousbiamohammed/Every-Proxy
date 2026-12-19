@@ -104,6 +104,7 @@ kotlin.code.style=official
 agp = "8.7.3"
 kotlin = "2.0.21"
 coreKtx = "1.15.0"
+coreSplashscreen = "1.0.1"
 appcompat = "1.7.0"
 material = "1.12.0"
 constraintlayout = "2.2.0"
@@ -118,6 +119,7 @@ espressoCore = "3.6.1"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
+androidx-core-splashscreen = { group = "androidx.core", name = "core-splashscreen", version.ref = "coreSplashscreen" }
 androidx-appcompat = { group = "androidx.appcompat", name = "appcompat", version.ref = "appcompat" }
 material = { group = "com.google.android.material", name = "material", version.ref = "material" }
 androidx-constraintlayout = { group = "androidx.constraintlayout", name = "constraintlayout", version.ref = "constraintlayout" }
@@ -206,6 +208,7 @@ android {
 
 dependencies {
     implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.core.splashscreen)
     implementation(libs.androidx.appcompat)
     implementation(libs.material)
     implementation(libs.androidx.constraintlayout)
@@ -269,8 +272,8 @@ dependencies {
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="false"
-        android:icon="@drawable/ic_launcher_fg"
-        android:roundIcon="@drawable/ic_launcher_fg"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.ProxyRelay"
@@ -280,6 +283,7 @@ dependencies {
         <activity
             android:name=".ui.MainActivity"
             android:exported="true"
+            android:theme="@style/Theme.ProxyRelay.Starting"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -347,10 +351,18 @@ dependencies {
       description: 'Light palette tokens for Material 3 DayNight theme.',
       content: `<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="brand_primary">#2563EB</color>
+    <color name="brand_primary">#00C5D8</color>
     <color name="brand_on_primary">#FFFFFF</color>
-    <color name="brand_primary_container">#DBEAFE</color>
-    <color name="brand_on_primary_container">#1E3A8A</color>
+    <color name="brand_primary_container">#E0F9FC</color>
+    <color name="brand_on_primary_container">#004E56</color>
+
+    <color name="brand_accent">#4338CA</color>
+    <color name="brand_on_accent">#FFFFFF</color>
+    <color name="brand_accent_container">#E0E7FF</color>
+    <color name="brand_on_accent_container">#1E1B4B</color>
+
+    <color name="ic_launcher_background">#00C5D8</color>
+    <color name="splash_background">#00C5D8</color>
 
     <color name="surface_bg">#F7F8FA</color>
     <color name="surface_card">#FFFFFF</color>
@@ -372,8 +384,8 @@ dependencies {
     <color name="status_warn">#B45309</color>
     <color name="status_error">#B91C1C</color>
 
-    <color name="spark_sent">#2563EB</color>
-    <color name="spark_recv">#0F766E</color>
+    <color name="spark_sent">#00C5D8</color>
+    <color name="spark_recv">#4338CA</color>
 </resources>
 `,
     },
@@ -381,13 +393,21 @@ dependencies {
       path: 'app/src/main/res/values-night/colors.xml',
       language: 'xml',
       category: 'resources',
-      description: 'Dark mode color overrides for Material 3 DayNight theme.',
+      description: 'Dark mode color overrides pairing #00C5D8 primary with accessible #818CF8 Indigo accent.',
       content: `<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="brand_primary">#60A5FA</color>
-    <color name="brand_on_primary">#0B1220</color>
-    <color name="brand_primary_container">#1E3A8A</color>
-    <color name="brand_on_primary_container">#DBEAFE</color>
+    <color name="brand_primary">#00C5D8</color>
+    <color name="brand_on_primary">#FFFFFF</color>
+    <color name="brand_primary_container">#004E56</color>
+    <color name="brand_on_primary_container">#E0F9FC</color>
+
+    <color name="brand_accent">#818CF8</color>
+    <color name="brand_on_accent">#1E1B4B</color>
+    <color name="brand_accent_container">#312E81</color>
+    <color name="brand_on_accent_container">#E0E7FF</color>
+
+    <color name="ic_launcher_background">#00C5D8</color>
+    <color name="splash_background">#00C5D8</color>
 
     <color name="surface_bg">#0B1120</color>
     <color name="surface_card">#111827</color>
@@ -409,8 +429,8 @@ dependencies {
     <color name="status_warn">#FBBF24</color>
     <color name="status_error">#F87171</color>
 
-    <color name="spark_sent">#60A5FA</color>
-    <color name="spark_recv">#2DD4BF</color>
+    <color name="spark_sent">#00C5D8</color>
+    <color name="spark_recv">#818CF8</color>
 </resources>
 `,
     },
@@ -418,7 +438,7 @@ dependencies {
       path: 'app/src/main/res/values/themes.xml',
       language: 'xml',
       category: 'resources',
-      description: 'Material Components DayNight application theme.',
+      description: 'Material 3 DayNight theme (#00C5D8 primary, #4338CA accent) and SplashScreen API starting theme with pre-12 fallback.',
       content: `<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.ProxyRelay" parent="Theme.Material3.DayNight.NoActionBar">
@@ -426,6 +446,10 @@ dependencies {
         <item name="colorOnPrimary">@color/brand_on_primary</item>
         <item name="colorPrimaryContainer">@color/brand_primary_container</item>
         <item name="colorOnPrimaryContainer">@color/brand_on_primary_container</item>
+        <item name="colorSecondary">@color/brand_accent</item>
+        <item name="colorOnSecondary">@color/brand_on_accent</item>
+        <item name="colorSecondaryContainer">@color/brand_accent_container</item>
+        <item name="colorOnSecondaryContainer">@color/brand_on_accent_container</item>
         <item name="android:windowBackground">@color/surface_bg</item>
         <item name="android:statusBarColor">@color/surface_card</item>
         <item name="android:navigationBarColor">@color/surface_card</item>
@@ -433,6 +457,16 @@ dependencies {
         <item name="colorSurface">@color/surface_card</item>
         <item name="colorOnSurface">@color/text_primary</item>
         <item name="colorOutline">@color/surface_stroke</item>
+    </style>
+
+    <style name="Theme.ProxyRelay.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/splash_background</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_splash_logo</item>
+        <item name="postSplashScreenTheme">@style/Theme.ProxyRelay</item>
+        <item name="android:windowBackground">@drawable/splash_background_legacy</item>
+        <item name="android:statusBarColor">@color/splash_background</item>
+        <item name="android:navigationBarColor">@color/splash_background</item>
+        <item name="android:windowLightStatusBar">false</item>
     </style>
 
     <style name="Widget.ProxyRelay.Card" parent="Widget.Material3.CardView.Outlined">
@@ -449,7 +483,7 @@ dependencies {
       path: 'app/src/main/res/values-night/themes.xml',
       language: 'xml',
       category: 'resources',
-      description: 'Dark theme status bar adjustment.',
+      description: 'Dark theme status bar adjustment with #00C5D8 primary, #818CF8 accent, and matching SplashScreen theme.',
       content: `<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.ProxyRelay" parent="Theme.Material3.DayNight.NoActionBar">
@@ -457,6 +491,10 @@ dependencies {
         <item name="colorOnPrimary">@color/brand_on_primary</item>
         <item name="colorPrimaryContainer">@color/brand_primary_container</item>
         <item name="colorOnPrimaryContainer">@color/brand_on_primary_container</item>
+        <item name="colorSecondary">@color/brand_accent</item>
+        <item name="colorOnSecondary">@color/brand_on_accent</item>
+        <item name="colorSecondaryContainer">@color/brand_accent_container</item>
+        <item name="colorOnSecondaryContainer">@color/brand_on_accent_container</item>
         <item name="android:windowBackground">@color/surface_bg</item>
         <item name="android:statusBarColor">@color/surface_card</item>
         <item name="android:navigationBarColor">@color/surface_card</item>
@@ -464,6 +502,16 @@ dependencies {
         <item name="colorSurface">@color/surface_card</item>
         <item name="colorOnSurface">@color/text_primary</item>
         <item name="colorOutline">@color/surface_stroke</item>
+    </style>
+
+    <style name="Theme.ProxyRelay.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/splash_background</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_splash_logo</item>
+        <item name="postSplashScreenTheme">@style/Theme.ProxyRelay</item>
+        <item name="android:windowBackground">@drawable/splash_background_legacy</item>
+        <item name="android:statusBarColor">@color/splash_background</item>
+        <item name="android:navigationBarColor">@color/splash_background</item>
+        <item name="android:windowLightStatusBar">false</item>
     </style>
 </resources>
 `,
@@ -530,6 +578,8 @@ dependencies {
     <string name="section_traffic">Live Traffic</string>
     <string name="section_connections">Connections</string>
     <string name="section_session_log">Session Log</string>
+    <string name="speed_tip_title">Hotspot &amp; VPN Speed Tip</string>
+    <string name="speed_tip_body">On a hotspot, 5 GHz gives far more throughput than 2.4 GHz. If speeds are still low, the VPN tunnel itself is often the real bottleneck.</string>
 
     <string name="notification_channel_name">Proxy Server Status</string>
     <string name="notification_channel_desc">Shows active local proxy IP, ports, and a quick stop action.</string>
@@ -554,50 +604,52 @@ dependencies {
 `,
     },
     {
-      path: 'app/src/main/res/drawable/ic_launcher_fg.xml',
+      path: 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml',
       language: 'xml',
       category: 'resources',
-      description: 'Vector launcher icon depicting bidirectional proxy relay.',
+      description: 'Adaptive launcher icon with solid #00C5D8 background, safe-zone white mark foreground, and Android 13+ monochrome layer.',
       content: `<?xml version="1.0" encoding="utf-8"?>
-<vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="48dp"
-    android:height="48dp"
-    android:viewportWidth="48"
-    android:viewportHeight="48">
-    <path
-        android:fillColor="#2563EB"
-        android:pathData="M10,0h28c5.52,0 10,4.48 10,10v28c0,5.52 -4.48,10 -10,10H10C4.48,48 0,43.52 0,38V10C0,4.48 4.48,0 10,0z" />
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M15,19l14,0l0,-4l7,6l-7,6l0,-4l-14,0z" />
-    <path
-        android:fillColor="#BFDBFE"
-        android:pathData="M33,29l-14,0l0,-4l-7,6l7,6l0,-4l14,0z" />
-</vector>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+    <monochrome android:drawable="@drawable/ic_launcher_monochrome" />
+</adaptive-icon>
 `,
     },
     {
-      path: 'app/src/main/res/drawable/ic_stat_proxy.xml',
+      path: 'app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml',
       language: 'xml',
       category: 'resources',
-      description: 'Monochrome notification icon for the foreground service.',
+      description: 'Round adaptive launcher icon sharing the exact same background, foreground, and monochrome layers.',
       content: `<?xml version="1.0" encoding="utf-8"?>
-<vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="24dp"
-    android:height="24dp"
-    android:viewportWidth="24"
-    android:viewportHeight="24">
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M4,8h11V5l5,4.5L15,14v-3H4V8zM20,16H9v3l-5,-4.5L9,10v3h11v3z" />
-</vector>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+    <monochrome android:drawable="@drawable/ic_launcher_monochrome" />
+</adaptive-icon>
+`,
+    },
+    {
+      path: 'app/src/main/res/drawable/splash_background_legacy.xml',
+      language: 'xml',
+      category: 'resources',
+      description: 'Pre-Android 12 launch windowBackground with solid #00C5D8 and centered ProxyRelay mark to prevent any white flash.',
+      content: `<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/splash_background" />
+    <item
+        android:width="192dp"
+        android:height="192dp"
+        android:drawable="@drawable/ic_splash_logo"
+        android:gravity="center" />
+</layer-list>
 `,
     },
     {
       path: 'app/src/main/res/layout/activity_main.xml',
       language: 'xml',
       category: 'layout',
-      description: 'Main single-screen layout with MaterialToolbar, two-tab TabLayout (Server / Client), and ViewPager2.',
+      description: 'Main single-screen layout with MaterialToolbar displaying the ProxyRelay brand mark next to the title, two-tab TabLayout (Server / Client), and ViewPager2.',
       content: `<?xml version="1.0" encoding="utf-8"?>
 <androidx.coordinatorlayout.widget.CoordinatorLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
@@ -615,17 +667,43 @@ dependencies {
             android:id="@+id/toolbar"
             android:layout_width="match_parent"
             android:layout_height="?attr/actionBarSize"
-            app:title="@string/app_name"
-            app:titleTextColor="@color/text_primary" />
+            app:contentInsetStart="16dp"
+            app:contentInsetEnd="16dp">
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <ImageView
+                    android:id="@+id/imgToolbarMark"
+                    android:layout_width="28dp"
+                    android:layout_height="28dp"
+                    android:contentDescription="@string/app_name"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/ic_brand_mark" />
+
+                <TextView
+                    android:id="@+id/txtToolbarTitle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="10dp"
+                    android:text="@string/app_name"
+                    android:textColor="@color/text_primary"
+                    android:textSize="18sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+        </com.google.android.material.appbar.MaterialToolbar>
 
         <com.google.android.material.tabs.TabLayout
             android:id="@+id/tabLayout"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:background="@color/surface_card"
-            app:tabIndicatorColor="@color/brand_primary"
+            app:tabIndicatorColor="@color/brand_accent"
             app:tabIndicatorFullWidth="false"
-            app:tabSelectedTextColor="@color/brand_primary"
+            app:tabSelectedTextColor="@color/brand_accent"
             app:tabTextColor="@color/text_secondary" />
 
         <View
@@ -1352,6 +1430,17 @@ dependencies {
                             android:textColor="@color/text_tertiary"
                             android:textDirection="ltr"
                             android:textSize="11sp" />
+
+                        <TextView
+                            android:id="@+id/txtHttpThroughput"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:fontFamily="monospace"
+                            android:text="in 0 B/s · out 0 B/s"
+                            android:textColor="@color/text_secondary"
+                            android:textDirection="ltr"
+                            android:textSize="11sp" />
                     </LinearLayout>
 
                     <com.google.android.material.materialswitch.MaterialSwitch
@@ -1490,6 +1579,17 @@ dependencies {
                             android:textColor="@color/text_tertiary"
                             android:textDirection="ltr"
                             android:textSize="11sp" />
+
+                        <TextView
+                            android:id="@+id/txtSocksThroughput"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:fontFamily="monospace"
+                            android:text="in 0 B/s · out 0 B/s"
+                            android:textColor="@color/text_secondary"
+                            android:textDirection="ltr"
+                            android:textSize="11sp" />
                     </LinearLayout>
 
                     <com.google.android.material.materialswitch.MaterialSwitch
@@ -1626,6 +1726,17 @@ dependencies {
                             android:layout_marginTop="2dp"
                             android:text="@string/tap_to_edit_hint"
                             android:textColor="@color/text_tertiary"
+                            android:textDirection="ltr"
+                            android:textSize="11sp" />
+
+                        <TextView
+                            android:id="@+id/txtPacThroughput"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:fontFamily="monospace"
+                            android:text="in 0 B/s · out 0 B/s"
+                            android:textColor="@color/text_secondary"
                             android:textDirection="ltr"
                             android:textSize="11sp" />
                     </LinearLayout>
@@ -1962,6 +2073,44 @@ dependencies {
                     android:textColor="@color/spark_recv"
                     android:textDirection="ltr"
                     android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/txtTrafficPerServer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:background="@color/surface_muted"
+                    android:fontFamily="monospace"
+                    android:padding="10dp"
+                    android:text="HTTP  in 0 B/s · out 0 B/s&#10;SOCKS in 0 B/s · out 0 B/s&#10;PAC   in 0 B/s · out 0 B/s"
+                    android:textColor="@color/text_secondary"
+                    android:textDirection="ltr"
+                    android:textSize="11sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:background="@color/surface_muted"
+                    android:orientation="vertical"
+                    android:padding="10dp">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/speed_tip_title"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="@string/speed_tip_body"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="11sp" />
+                </LinearLayout>
 
                 <${pkg}.ui.SparklineView
                     android:id="@+id/sparklineView"

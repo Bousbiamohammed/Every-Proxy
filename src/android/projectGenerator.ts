@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
 import type { GeneratedFile, ProjectConfig } from '../types/project';
+import { generateBrandPngAssets } from './brandAssets';
 import { generateGradleAndResources } from './gradleAndResources';
 import { generateKotlinCore } from './kotlinCore';
 import { generateKotlinUiAndTests } from './kotlinUiAndTests';
@@ -17,6 +18,7 @@ export const DEFAULT_PROJECT_CONFIG: ProjectConfig = {
 export function generateAndroidProject(config: ProjectConfig): GeneratedFile[] {
   const all = [
     ...generateGradleAndResources(config),
+    ...generateBrandPngAssets(),
     ...generateKotlinCore(config),
     ...generateKotlinUiAndTests(config),
   ];
@@ -72,7 +74,16 @@ export async function downloadProjectZip(
   }
 
   for (const file of files) {
-    root.file(file.path, file.content);
+    if (file.isBinary && file.assetUrl) {
+      const res = await fetch(file.assetUrl);
+      if (!res.ok) {
+        throw new Error(`Failed to fetch brand asset: ${file.path}`);
+      }
+      const bytes = await res.arrayBuffer();
+      root.file(file.path, bytes);
+    } else {
+      root.file(file.path, file.content);
+    }
   }
 
   const blob = await zip.generateAsync({ type: 'blob' });

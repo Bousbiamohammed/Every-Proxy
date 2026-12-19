@@ -63,6 +63,7 @@ class ProxyRelayApp : Application() {
 import android.content.Intent
 import android.os.Bundle
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import com.google.android.material.tabs.TabLayoutMediator
 import ${pkg}.R
 import ${pkg}.data.ProxyPreferences
@@ -72,6 +73,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        installSplashScreen()
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
@@ -1594,6 +1596,19 @@ class ServerFragment : Fragment() {
                             "Sent   cur \${formatRate(snap.currentSentPerSec)} · max \${formatRate(snap.maxSentPerSec)} · total \${formatBytes(snap.totalSent)}"
                         binding.txtTrafficRecv.text =
                             "Recv   cur \${formatRate(snap.currentReceivedPerSec)} · max \${formatRate(snap.maxReceivedPerSec)} · total \${formatBytes(snap.totalReceived)}"
+
+                        binding.txtHttpThroughput.text =
+                            "in \${formatRate(snap.http.sentBytesPerSec)} · out \${formatRate(snap.http.receivedBytesPerSec)}"
+                        binding.txtSocksThroughput.text =
+                            "in \${formatRate(snap.socks.sentBytesPerSec)} · out \${formatRate(snap.socks.receivedBytesPerSec)}"
+                        binding.txtPacThroughput.text =
+                            "in \${formatRate(snap.pac.sentBytesPerSec)} · out \${formatRate(snap.pac.receivedBytesPerSec)}"
+
+                        binding.txtTrafficPerServer.text =
+                            "HTTP  in \${formatRate(snap.http.sentBytesPerSec)} · out \${formatRate(snap.http.receivedBytesPerSec)}\\n" +
+                            "SOCKS in \${formatRate(snap.socks.sentBytesPerSec)} · out \${formatRate(snap.socks.receivedBytesPerSec)}\\n" +
+                            "PAC   in \${formatRate(snap.pac.sentBytesPerSec)} · out \${formatRate(snap.pac.receivedBytesPerSec)}"
+
                         binding.txtConnections.text =
                             "Active: \${LatinDigits.formatInt(snap.activeConnections)} · Recent: \${LatinDigits.formatInt(snap.recentConnections)}"
                         binding.sparklineView.setSamples(snap.history)
@@ -1953,6 +1968,29 @@ Tap any server card (HTTP, SOCKS, or PAC) to open \`ServerEditBottomSheet\` with
 11. **Isolated server scopes**: Each server runs its accept loop on its own \`CoroutineScope(SupervisorJob() + Dispatchers.IO)\` and tracks every open socket so \`stop()\` closes them all immediately.
 12. **Full cleanup**: \`onTaskRemoved\` and \`onDestroy\` close all sockets, release the wake lock, and cancel the foreground notification.
 13. **Honest UI state**: Switches reflect actual bound \`ServerSocket\` status. If Android kills or restarts the service, a notice banner explains what happened and offers a one-tap restart.
+
+## Performance & Speed Tips
+
+1. **\`TCP_NODELAY\`** enabled on both client and upstream sockets for HTTP and SOCKS tunnels to eliminate Nagle lag.
+2. **Simultaneous bidirectional copy**: dedicated relay threads pump client→upstream and upstream→client in parallel (never sequentially).
+3. **64 KB buffers** with \`receiveBufferSize\` / \`sendBufferSize\` ≥ 64 KB on both sides; HTTP bodies stream in chunks instead of buffering in memory.
+4. **Non-blocking ring-buffer logger**: bounded 300-line ring buffer fed via an \`ArrayBlockingQueue\` drained on a low-priority background thread; zero per-chunk or per-connection logging on the copy path.
+5. **Bounded accept worker pools**: \`ThreadPoolExecutor\` (8 core, 64 max, bounded queue) for HTTP and SOCKS, with zero work on the accept thread.
+6. **DNS cache (\`DnsCache.kt\`)**: caches resolved hosts for 5 minutes so repeated requests skip DNS lookups.
+7. **HTTP/1.1 keep-alive & tunnel timeouts**: plain HTTP reuses the upstream socket when the client keeps its connection alive; \`CONNECT\` and SOCKS tunnels use \`soTimeout = 0\`.
+8. **\`SO_REUSEADDR\` & deterministic close**: listeners set \`reuseAddress = true\` and every socket closes in a \`finally\` block so ports free instantly.
+9. **Wake lock & off-main-thread I/O**: \`PARTIAL_WAKE_LOCK\` stays held while any server runs, with zero per-connection work on the main thread.
+10. **Per-server throughput**: live bytes/sec in and out displayed on each server card and in the Live Traffic panel.
+
+> **Hotspot & VPN Speed Tip**: On a hotspot, **5 GHz** gives far more throughput than 2.4 GHz. If speeds are still low, the **VPN tunnel itself** is often the real bottleneck.
+
+## Brand Identity & App Icons
+
+- **Adaptive launcher icons**: \`mipmap-anydpi-v26/ic_launcher.xml\` and \`ic_launcher_round.xml\` with solid \`#00C5D8\` background, white mark foreground inside the 66dp safe zone of the 108dp canvas, and Android 13+ \`<monochrome>\` alpha mask layer.
+- **Legacy PNG mipmaps**: \`ic_launcher.png\` and \`ic_launcher_round.png\` generated at \`mdpi\` (48), \`hdpi\` (72), \`xhdpi\` (96), \`xxhdpi\` (144), and \`xxxhdpi\` (192).
+- **SplashScreen API**: \`Theme.ProxyRelay.Starting\` centers the mark on \`#00C5D8\` via \`androidx.core:core-splashscreen\`, with \`drawable/splash_background_legacy.xml\` preventing a white flash on Android < 12.
+- **Notifications**: white-on-transparent \`ic_stat_proxy.png\` small icon (safe for Android tinting) and full-color \`#00C5D8\` \`ic_notification_large.png\` large icon.
+- **Material 3 Theme**: primary \`#00C5D8\` with white content (\`#FFFFFF\`), paired with accessible non-cyan Indigo accent \`#4338CA\` (\`#818CF8\` in dark mode).
 
 ## Build Instructions
 
