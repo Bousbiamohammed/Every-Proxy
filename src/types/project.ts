@@ -47,7 +47,7 @@ export interface LogEntry {
   id: string;
   timestamp: string;
   level: 'info' | 'warn' | 'error';
-  tag: 'HTTP' | 'SOCKS' | 'PAC' | 'NET' | 'SVC' | 'CLIENT';
+  tag: 'HTTP' | 'SOCKS' | 'PAC' | 'NET' | 'SVC' | 'CLIENT' | 'SELF-TEST';
   message: string;
 }
 

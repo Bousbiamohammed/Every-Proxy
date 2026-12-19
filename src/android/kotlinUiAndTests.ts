@@ -755,6 +755,7 @@ import ${pkg}.R
 import ${pkg}.core.LatinDigits
 import ${pkg}.core.NetworkMonitor
 import ${pkg}.core.ProxyStateStore
+import ${pkg}.core.SocketErrors
 import ${pkg}.data.ProxyPreferences
 import ${pkg}.databinding.BottomSheetServerEditBinding
 import ${pkg}.model.ServerConfig
@@ -807,14 +808,16 @@ class ServerEditBottomSheet : BottomSheetDialogFragment() {
             ServerKind.PAC -> "Edit PAC Auto-Config Server"
         }
 
-        // 1. IP Address dropdown listing every local IPv4 + interface name, defaulting to hotspot/Wi-Fi
+        // 1. IP Address dropdown listing every local IPv4 + interface name.
+        // Defaults to hotspot or Wi-Fi; VPN tunnel interfaces are marked not shareable.
         val discovered = NetworkMonitor.discoverIpv4Addresses()
         val options = buildList {
             discovered.forEach { info ->
                 val ip = LatinDigits.formatIp(info.ipAddress)
-                add(IpOption(ip, "$ip (\${info.interfaceName} · \${info.label})"))
+                val suffix = if (info.isVpn) "\${info.interfaceName} · VPN — Not shareable" else "\${info.interfaceName} · \${info.label}"
+                add(IpOption(ip, "$ip ($suffix)"))
             }
-            add(IpOption("0.0.0.0", "0.0.0.0 (All interfaces)"))
+            add(IpOption("0.0.0.0", "0.0.0.0 (All LAN interfaces)"))
             if (current.bindAddress.isNotBlank() &&
                 current.bindAddress != "0.0.0.0" &&
                 none { it.ip == current.bindAddress }
@@ -824,17 +827,11 @@ class ServerEditBottomSheet : BottomSheetDialogFragment() {
             }
         }
 
-        val defaultHotspotOrWifi = discovered.firstOrNull {
-            val n = it.interfaceName.lowercase()
-            n.startsWith("ap") || n.startsWith("swlan") || n.startsWith("softap")
-        } ?: discovered.firstOrNull {
-            it.interfaceName.lowercase().startsWith("wlan")
-        } ?: discovered.firstOrNull()
-
+        val defaultLanIp = NetworkMonitor.defaultLanBindAddress(discovered)
+        val savedIsVpn = NetworkMonitor.isVpnAddress(current.bindAddress, discovered)
         selectedBindIp = when {
-            current.bindAddress.isNotBlank() && current.bindAddress != "0.0.0.0" -> current.bindAddress
-            defaultHotspotOrWifi != null -> defaultHotspotOrWifi.ipAddress
-            else -> "0.0.0.0"
+            current.bindAddress.isNotBlank() && current.bindAddress != "0.0.0.0" && !savedIsVpn -> current.bindAddress
+            else -> defaultLanIp
         }
 
         val ipAdapter = ArrayAdapter(requireContext(), android.R.layout.simple_dropdown_item_1line, options)
@@ -842,7 +839,11 @@ class ServerEditBottomSheet : BottomSheetDialogFragment() {
         val initialOption = options.firstOrNull { it.ip == selectedBindIp } ?: options.first()
         binding.actvEditBindIp.setText(initialOption.label, false)
         binding.actvEditBindIp.setOnItemClickListener { _, _, position, _ ->
-            selectedBindIp = options[position].ip
+            val picked = options[position]
+            selectedBindIp = picked.ip
+            if (NetworkMonitor.isVpnAddress(picked.ip, discovered)) {
+                showTestResult(false, "VPN tunnel interface is not shareable. Select hotspot or Wi-Fi so LAN clients can connect.")
+            }
         }
 
         // 2. Port (Western Latin digits only)
@@ -985,7 +986,7 @@ class ServerEditBottomSheet : BottomSheetDialogFragment() {
             }
         } catch (e: Exception) {
             val ms = LatinDigits.formatLong(System.currentTimeMillis() - start)
-            false to "Failed ($ms ms) · \${e.javaClass.simpleName}: \${e.message ?: "Connection failed"}"
+            false to "Failed ($ms ms) · \${SocketErrors.format(e)}"
         }
     }
 
@@ -1019,6 +1020,10 @@ class ServerEditBottomSheet : BottomSheetDialogFragment() {
         }
 
         val bindIp = selectedBindIp.ifBlank { "0.0.0.0" }
+        if (NetworkMonitor.isVpnAddress(bindIp)) {
+            showTestResult(false, "Cannot bind listener to VPN interface $bindIp. Hotspot/Wi-Fi clients cannot route to a 10.x tunnel address.")
+            return
+        }
         val wasActiveOrEnabled = when (kind) {
             ServerKind.HTTP -> {
                 prefs.httpBindAddress = bindIp
@@ -1138,6 +1143,7 @@ import ${pkg}.databinding.DialogQrCodeBinding
 import ${pkg}.databinding.FragmentServerBinding
 import ${pkg}.model.ServerKind
 import ${pkg}.model.ServerStatus
+import ${pkg}.proxy.ProxySelfTester
 import ${pkg}.service.ProxyForegroundService
 import kotlinx.coroutines.launch
 
@@ -1358,6 +1364,10 @@ class ServerFragment : Fragment() {
             }
         }
 
+        binding.btnRunSelfTest.setOnClickListener {
+            runSelfTest()
+        }
+
         binding.btnCopyLog.setOnClickListener {
             copyToClipboard("Session Log", ProxyStateStore.logger.asPlainText())
         }
@@ -1554,11 +1564,73 @@ class ServerFragment : Fragment() {
 
                         refreshBatteryOptCard()
 
-                        val primaryIp = LatinDigits.formatIp(state.addresses.firstOrNull()?.ipAddress ?: "127.0.0.1")
+                        val shareable = state.addresses.filter { it.isShareable }
+                        val primaryIp = LatinDigits.formatIp(
+                            shareable.firstOrNull { it.isHotspot }?.ipAddress
+                                ?: shareable.firstOrNull()?.ipAddress
+                                ?: "127.0.0.1"
+                        )
                         binding.txtProxyDetails.text = buildString {
                             append("HTTP Proxy: $httpBind:$httpPortStr · Auth: \${if (state.http.authEnabled) "ON (\${state.http.username})" else "OFF"}\\n")
                             append("SOCKS Proxy: $socksBind:$socksPortStr · Auth: \${if (state.socks.authEnabled) "ON (\${state.socks.username})" else "OFF"}\\n")
                             append("PAC File: http://$primaryIp:$pacPortStr/proxy.pac · Auth: \${if (state.pac.authEnabled) "ON (\${state.pac.username})" else "OFF"}")
+                        }
+
+                        // Egress path readout
+                        val egress = state.egress
+                        if (egress.interfaceName != null) {
+                            val tag = if (egress.isVpn) "VPN tunnel" else "Direct (no VPN)"
+                            val timeNote = egress.updatedAt?.let { " · $it" } ?: ""
+                            binding.txtEgressInterface.text =
+                                "Outbound socket: \${egress.interfaceName} (\${egress.localIp ?: "?"}) · $tag$timeNote"
+                            binding.txtEgressInterface.setTextColor(
+                                ContextCompat.getColor(
+                                    requireContext(),
+                                    if (egress.isVpn) R.color.status_running else R.color.status_warn
+                                )
+                            )
+                        } else {
+                            binding.txtEgressInterface.text = "Outbound socket: Waiting for traffic"
+                            binding.txtEgressInterface.setTextColor(
+                                ContextCompat.getColor(requireContext(), R.color.text_secondary)
+                            )
+                        }
+                        binding.txtEgressPublicIp.text = if (!egress.publicIp.isNullOrBlank()) {
+                            "Public IP: \${LatinDigits.formatIp(egress.publicIp)}"
+                        } else {
+                            "Public IP: Not measured yet (run self-test)"
+                        }
+
+                        // Self-test readout
+                        val report = state.selfTest
+                        binding.btnRunSelfTest.isEnabled = !report.running
+                        binding.progressSelfTest.visibility = if (report.running) View.VISIBLE else View.GONE
+                        val stepViews = listOf(binding.txtSelfTestStep1, binding.txtSelfTestStep2, binding.txtSelfTestStep3)
+                        val defaults = listOf(
+                            "1. TCP listener: Not run",
+                            "2. HTTP via proxy: Not run",
+                            "3. Public IP via proxy: Not run"
+                        )
+                        stepViews.forEachIndexed { idx, tv ->
+                            val step = report.steps.getOrNull(idx)
+                            if (step == null) {
+                                tv.text = if (report.running) "\${idx + 1}. Testing..." else defaults[idx]
+                                tv.setTextColor(ContextCompat.getColor(requireContext(), R.color.text_secondary))
+                            } else {
+                                val badge = if (step.passed) "PASS" else "FAIL"
+                                val ms = LatinDigits.formatLong(step.latencyMs)
+                                tv.text = "$badge · \${step.name} ($ms ms) — \${LatinDigits.toLatinDigits(step.detail)}"
+                                tv.setTextColor(
+                                    ContextCompat.getColor(
+                                        requireContext(),
+                                        if (step.passed) R.color.status_running else R.color.status_error
+                                    )
+                                )
+                            }
+                        }
+                        if (!report.summary.isNullOrBlank()) {
+                            val ts = report.completedAt?.let { " [$it]" } ?: ""
+                            binding.txtSelfTestSummary.text = LatinDigits.toLatinDigits(report.summary) + ts
                         }
 
                         currentSetupPageUrl = "http://$primaryIp:$pacPortStr/setup"
@@ -1567,18 +1639,23 @@ class ServerFragment : Fragment() {
                         ipAdapter.submitList(
                             state.addresses.map {
                                 val ip = LatinDigits.formatIp(it.ipAddress)
-                                CopyRow(ip, "\${it.interfaceName} · \${it.label}", ip)
+                                val desc = if (it.isVpn) {
+                                    "\${it.interfaceName} · Not shareable (VPN)"
+                                } else {
+                                    "\${it.interfaceName} · \${it.label}"
+                                }
+                                CopyRow(ip, desc, ip)
                             }
                         )
                         pacAdapter.submitList(
-                            state.addresses.map {
+                            shareable.map {
                                 val ip = LatinDigits.formatIp(it.ipAddress)
                                 val url = "http://$ip:$pacPortStr/proxy.pac"
                                 PacUrlRow(url, "\${it.interfaceName} · routes to HTTP :$httpPortStr")
                             }
                         )
                         manualAdapter.submitList(
-                            state.addresses.map {
+                            shareable.map {
                                 val ip = LatinDigits.formatIp(it.ipAddress)
                                 val endpoint = "$ip:$httpPortStr"
                                 CopyRow(
@@ -1620,6 +1697,37 @@ class ServerFragment : Fragment() {
                     }
                 }
             }
+        }
+    }
+
+    private fun runSelfTest() {
+        val state = ProxyStateStore.state.value
+        val shareable = state.addresses.filter { it.isShareable }
+        val targetIp = when {
+            state.http.bindAddress.isNotBlank() &&
+                state.http.bindAddress != "0.0.0.0" &&
+                !NetworkMonitor.isVpnAddress(state.http.bindAddress, state.addresses) -> state.http.bindAddress
+            else -> shareable.firstOrNull { it.isHotspot }?.ipAddress
+                ?: shareable.firstOrNull()?.ipAddress
+                ?: "127.0.0.1"
+        }
+
+        ProxyStateStore.setSelfTest(
+            ${pkg}.model.SelfTestReport(
+                running = true,
+                steps = emptyList(),
+                summary = "Testing $targetIp:\${LatinDigits.formatInt(state.http.port)}..."
+            )
+        )
+        viewLifecycleOwner.lifecycleScope.launch {
+            val report = ProxySelfTester.run(
+                lanIp = targetIp,
+                port = state.http.port,
+                authEnabled = state.http.authEnabled,
+                username = state.http.username,
+                password = state.http.password
+            )
+            ProxyStateStore.setSelfTest(report)
         }
     }
 
@@ -1991,6 +2099,18 @@ Tap any server card (HTTP, SOCKS, or PAC) to open \`ServerEditBottomSheet\` with
 - **SplashScreen API**: \`Theme.ProxyRelay.Starting\` centers the mark on \`#00C5D8\` via \`androidx.core:core-splashscreen\`, with \`drawable/splash_background_legacy.xml\` preventing a white flash on Android < 12.
 - **Notifications**: white-on-transparent \`ic_stat_proxy.png\` small icon (safe for Android tinting) and full-color \`#00C5D8\` \`ic_notification_large.png\` large icon.
 - **Material 3 Theme**: primary \`#00C5D8\` with white content (\`#FFFFFF\`), paired with accessible non-cyan Indigo accent \`#4338CA\` (\`#818CF8\` in dark mode).
+
+## Tunnel Path, Self-Test & Diagnostics
+
+1. **Normal UID-routed outbound sockets**: Outbound \`Socket()\` instances are created normally by the app process so Android routes them through the active VPN by UID. The app never calls \`bindSocket()\` on the VPN interface and never calls \`VpnService.protect()\`.
+2. **LAN-only listener binding**: Listeners default to the hotspot interface (\`ap0\`/\`swlan0\`), fall back to Wi-Fi, and refuse binding to VPN tunnel interfaces (\`tun\`, \`wg\`, \`ppp\`, \`tap\`, \`ipsec\`, \`utun\`). VPN interfaces are marked **Not shareable** and excluded from PAC/Manual client setup URLs.
+3. **Built-in 3-step self-test (\`ProxySelfTester.kt\`)**:
+   - Step 1: TCP connect to the listener's own LAN IP and port.
+   - Step 2: Send a real HTTP request through the proxy to \`example.com\`.
+   - Step 3: Fetch the public IP through the proxy (\`api.ipify.org\`).
+   Reports pass/fail, latency, and fault isolation (listener vs. tunnel vs. client).
+4. **Live Egress Path**: Captures \`remote.localAddress\` after each outbound \`connect()\` and pairs it with the public IP fetched in Step 3 so you can verify traffic exits via the VPN.
+5. **Exact errno logging (\`SocketErrors.kt\`)**: Walks the exception cause chain for \`android.system.ErrnoException\` and logs the exact exception class, message, and numeric/symbolic \`errno\` (e.g. \`[errno=111 ECONNREFUSED]\`) for every failed connection.
 
 ## Build Instructions
 

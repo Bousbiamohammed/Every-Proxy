@@ -49,7 +49,34 @@ data class ServerConfig(
 data class NetworkAddressInfo(
     val interfaceName: String,
     val ipAddress: String,
-    val label: String
+    val label: String,
+    val isVpn: Boolean = false,
+    val isHotspot: Boolean = false
+) {
+    val isShareable: Boolean
+        get() = !isVpn
+}
+
+data class EgressPathInfo(
+    val interfaceName: String? = null,
+    val localIp: String? = null,
+    val isVpn: Boolean = false,
+    val publicIp: String? = null,
+    val updatedAt: String? = null
+)
+
+data class SelfTestStep(
+    val name: String,
+    val passed: Boolean,
+    val detail: String,
+    val latencyMs: Long = 0L
+)
+
+data class SelfTestReport(
+    val running: Boolean = false,
+    val steps: List<SelfTestStep> = emptyList(),
+    val summary: String? = null,
+    val completedAt: String? = null
 )
 
 data class TrafficSample(
@@ -109,6 +136,8 @@ data class ProxyUiState(
     val vpnActive: Boolean = false,
     val vpnLanConfirmed: Boolean = false,
     val addresses: List<NetworkAddressInfo> = emptyList(),
+    val egress: EgressPathInfo = EgressPathInfo(),
+    val selfTest: SelfTestReport = SelfTestReport(),
     val traffic: TrafficSnapshot = TrafficSnapshot(),
     val logs: List<LogEntry> = emptyList()
 ) {
@@ -125,25 +154,92 @@ object BindErrorFormatter {
     fun format(port: Int, error: Throwable): String = format("0.0.0.0", port, error)
 
     fun format(bindAddress: String, port: Int, error: Throwable): String {
-        val type = error.javaClass.simpleName
-        val detail = error.message?.takeIf { it.isNotBlank() } ?: "Socket bind failed"
+        val detail = ${pkg}.core.SocketErrors.format(error)
         val portText = String.format(java.util.Locale.ROOT, "%d", port)
         return if (isLocalNetworkPermissionBlock(error)) {
-            "$type on $bindAddress:$portText: $detail (local network permission denied or blocked by OS)"
+            "Bind on $bindAddress:$portText failed — $detail (local network permission denied or blocked by OS)"
         } else {
-            "$type on $bindAddress:$portText: $detail"
+            "Bind on $bindAddress:$portText failed — $detail"
         }
     }
 
     fun isLocalNetworkPermissionBlock(error: Throwable): Boolean {
         if (error is SecurityException) return true
-        val msg = (error.message ?: "").lowercase()
+        val msg = (${pkg}.core.SocketErrors.format(error)).lowercase()
         return msg.contains("permission denied") ||
             msg.contains("eacces") ||
             msg.contains("eperm") ||
             msg.contains("operation not permitted") ||
             msg.contains("local network")
     }
+}
+`,
+    },
+    {
+      path: `${base}/core/SocketErrors.kt`,
+      language: 'kotlin',
+      category: 'kotlin',
+      description: 'Extracts exact exception type, message, and Linux errno (numeric + symbolic via OsConstants) for every failed socket operation.',
+      content: `package ${pkg}.core
+
+import android.system.ErrnoException
+import android.system.OsConstants
+
+object SocketErrors {
+    private val ERRNO_PATTERN = Regex("\\\\b(E[A-Z0-9_]+)\\\\b")
+    private val ERRNO_NUM_PATTERN = Regex("errno\\\\s*=?\\\\s*(\\\\d+)", RegexOption.IGNORE_CASE)
+
+    fun format(error: Throwable): String {
+        val type = error.javaClass.simpleName
+        val message = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "No error detail"
+        val errnoTag = extractErrno(error)
+        return if (errnoTag != null) {
+            "$type: $message [$errnoTag]"
+        } else {
+            "$type: $message"
+        }
+    }
+
+    private fun extractErrno(error: Throwable): String? {
+        var cur: Throwable? = error
+        var depth = 0
+        while (cur != null && depth < 8) {
+            if (cur is ErrnoException) {
+                val name = runCatching { OsConstants.errnoName(cur.errno) }.getOrNull()
+                return if (!name.isNullOrBlank()) {
+                    "errno=\${LatinDigits.formatInt(cur.errno)} $name"
+                } else {
+                    "errno=\${LatinDigits.formatInt(cur.errno)}"
+                }
+            }
+            val msg = cur.message.orEmpty()
+            val numMatch = ERRNO_NUM_PATTERN.find(msg)
+            val symMatch = ERRNO_PATTERN.find(msg)
+            if (numMatch != null && symMatch != null) {
+                return "errno=\${numMatch.groupValues[1]} \${symMatch.groupValues[1]}"
+            }
+            if (numMatch != null) {
+                return "errno=\${numMatch.groupValues[1]}"
+            }
+            if (symMatch != null && isKnownErrnoName(symMatch.groupValues[1])) {
+                return symMatch.groupValues[1]
+            }
+            cur = cur.cause
+            depth++
+        }
+        return null
+    }
+
+    private fun isKnownErrnoName(token: String): Boolean {
+        return token in KNOWN_ERRNOS
+    }
+
+    private val KNOWN_ERRNOS = setOf(
+        "EACCES", "EPERM", "EADDRINUSE", "EADDRNOTAVAIL", "ECONNREFUSED",
+        "ECONNRESET", "ECONNABORTED", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH",
+        "ENETDOWN", "EPIPE", "EBADF", "EINVAL", "EMFILE", "ENFILE", "ENOBUFS",
+        "EAFNOSUPPORT", "EPROTONOSUPPORT", "EINPROGRESS", "EALREADY", "ENOTCONN"
+    )
 }
 `,
     },
@@ -850,11 +946,16 @@ object OemSettingsHelper {
 
 import android.content.Context
 import ${pkg}.data.ProxyPreferences
+import ${pkg}.model.EgressPathInfo
 import ${pkg}.model.NetworkAddressInfo
 import ${pkg}.model.ProxyUiState
+import ${pkg}.model.SelfTestReport
 import ${pkg}.model.ServerConfig
 import ${pkg}.model.ServerKind
 import ${pkg}.model.ServerStatus
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -993,11 +1094,46 @@ object ProxyStateStore {
     }
 
     fun setAddresses(addresses: List<NetworkAddressInfo>) {
-        val vpnFromIfaces = addresses.any {
-            val n = it.interfaceName.lowercase()
-            n.startsWith("tun") || n.startsWith("wg")
+        val vpnFromIfaces = addresses.any { it.isVpn }
+        _state.update { it.copy(addresses = addresses, vpnActive = vpnFromIfaces) }
+    }
+
+    fun recordOutboundSocket(localAddressRaw: String?) {
+        val cleanIp = localAddressRaw?.trim()?.removePrefix("/")?.takeIf { it.isNotEmpty() } ?: return
+        val formattedIp = LatinDigits.formatIp(cleanIp)
+        _state.update { current ->
+            val matched = current.addresses.firstOrNull { it.ipAddress == formattedIp }
+            val ifaceName = matched?.interfaceName ?: when {
+                formattedIp.startsWith("10.") && current.vpnActive -> "tun0 (inferred)"
+                else -> "unknown"
+            }
+            val isVpn = matched?.isVpn ?: (ifaceName.lowercase().startsWith("tun") || ifaceName.lowercase().startsWith("wg"))
+            val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+            current.copy(
+                egress = current.egress.copy(
+                    interfaceName = ifaceName,
+                    localIp = formattedIp,
+                    isVpn = isVpn,
+                    updatedAt = ts
+                )
+            )
         }
-        _state.update { it.copy(addresses = addresses, vpnActive = it.vpnActive || vpnFromIfaces) }
+    }
+
+    fun setPublicIp(publicIp: String?) {
+        val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        _state.update { current ->
+            current.copy(
+                egress = current.egress.copy(
+                    publicIp = publicIp?.let { LatinDigits.formatIp(it.trim()) },
+                    updatedAt = ts
+                )
+            )
+        }
+    }
+
+    fun setSelfTest(report: SelfTestReport) {
+        _state.update { it.copy(selfTest = report) }
     }
 }
 `,
@@ -1094,26 +1230,70 @@ class NetworkMonitor(
                 for (addr in addrs) {
                     if (addr is Inet4Address && !addr.isLoopbackAddress) {
                         val ip = addr.hostAddress?.let { LatinDigits.formatIp(it) } ?: continue
+                        val vpn = isVpnInterface(iface.name)
+                        val hotspot = isHotspotInterface(iface.name)
                         results.add(
                             NetworkAddressInfo(
                                 interfaceName = iface.name,
                                 ipAddress = ip,
-                                label = labelForInterface(iface.name)
+                                label = labelForInterface(iface.name, vpn, hotspot),
+                                isVpn = vpn,
+                                isHotspot = hotspot
                             )
                         )
                     }
                 }
             }
 
-            return results.sortedBy { sortPriority(it.interfaceName) }
+            return results.sortedBy { sortPriority(it.interfaceName, it.isVpn, it.isHotspot) }
         }
 
-        private fun labelForInterface(name: String): String {
+        fun isVpnInterface(name: String): Boolean {
+            val n = name.lowercase()
+            return n.startsWith("tun") ||
+                n.startsWith("wg") ||
+                n.startsWith("ppp") ||
+                n.startsWith("tap") ||
+                n.startsWith("ipsec") ||
+                n.startsWith("utun")
+        }
+
+        fun isHotspotInterface(name: String): Boolean {
+            val n = name.lowercase()
+            return n.startsWith("ap") ||
+                n.startsWith("swlan") ||
+                n.startsWith("softap") ||
+                n.startsWith("tether") ||
+                n == "wlan1"
+        }
+
+        fun isVpnAddress(ip: String, addresses: List<NetworkAddressInfo> = discoverIpv4Addresses()): Boolean {
+            if (ip.isBlank() || ip == "0.0.0.0") return false
+            return addresses.any { it.ipAddress == ip && it.isVpn }
+        }
+
+        /**
+         * Returns the preferred LAN address for listeners: hotspot first, then Wi-Fi,
+         * then Ethernet/USB. Never returns a VPN tunnel address.
+         */
+        fun defaultLanBindAddress(addresses: List<NetworkAddressInfo> = discoverIpv4Addresses()): String {
+            val shareable = addresses.filter { it.isShareable }
+            val preferred = shareable.firstOrNull { it.isHotspot }
+                ?: shareable.firstOrNull { it.interfaceName.lowercase().startsWith("wlan") }
+                ?: shareable.firstOrNull {
+                    val n = it.interfaceName.lowercase()
+                    n.startsWith("eth") || n.startsWith("rndis")
+                }
+                ?: shareable.firstOrNull()
+            return preferred?.ipAddress ?: "0.0.0.0"
+        }
+
+        private fun labelForInterface(name: String, isVpn: Boolean, isHotspot: Boolean): String {
             val n = name.lowercase()
             return when {
-                n.startsWith("ap") || n.startsWith("swlan") || n.startsWith("softap") -> "Hotspot"
+                isHotspot -> "Hotspot"
                 n.startsWith("wlan") -> "Wi-Fi"
-                n.startsWith("tun") || n.startsWith("wg") -> "VPN Tunnel"
+                isVpn -> "VPN Tunnel · Not shareable"
                 n.startsWith("eth") || n.startsWith("rndis") -> "Ethernet / USB"
                 n.startsWith("rmnet") || n.startsWith("ccmni") -> "Cellular"
                 else -> "Interface"
@@ -1125,19 +1305,16 @@ class NetworkMonitor(
             val network = cm.activeNetwork
             val caps = if (network != null) cm.getNetworkCapabilities(network) else null
             if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return true
-            return discoverIpv4Addresses().any {
-                val n = it.interfaceName.lowercase()
-                n.startsWith("tun") || n.startsWith("wg")
-            }
+            return discoverIpv4Addresses().any { it.isVpn }
         }
 
-        private fun sortPriority(name: String): Int {
+        private fun sortPriority(name: String, isVpn: Boolean, isHotspot: Boolean): Int {
             val n = name.lowercase()
             return when {
-                n.startsWith("ap") || n.startsWith("swlan") -> 0
+                isHotspot -> 0
                 n.startsWith("wlan") -> 1
                 n.startsWith("eth") || n.startsWith("rndis") -> 2
-                n.startsWith("tun") || n.startsWith("wg") -> 3
+                !isVpn -> 3
                 else -> 4
             }
         }
@@ -1334,7 +1511,9 @@ object SocketRelay {
       content: `package ${pkg}.proxy
 
 import ${pkg}.core.DnsCache
+import ${pkg}.core.ProxyStateStore
 import ${pkg}.core.SessionLogger
+import ${pkg}.core.SocketErrors
 import ${pkg}.core.TrafficMeter
 import ${pkg}.model.ServerKind
 import java.io.BufferedInputStream
@@ -1584,8 +1763,12 @@ class HttpProxyServer(
 
                 if (!canKeepAlive) return
             }
-        } catch (_: Exception) {
-            // Normal disconnect/timeout; avoid flooding session log on hot path
+        } catch (e: java.io.EOFException) {
+            // Normal client EOF
+        } catch (e: Exception) {
+            if (isRunning) {
+                logger.error("HTTP", "Connection failed — \${SocketErrors.format(e)}")
+            }
         } finally {
             closeUpstream(upstreamSocket)
             openSockets.remove(client)
@@ -1596,14 +1779,19 @@ class HttpProxyServer(
 
     private fun openUpstream(host: String, port: Int, readTimeoutMs: Int): Socket {
         val resolved = DnsCache.resolve(host)
+        // Outbound sockets are created normally by the app process so Android routes them
+        // through the active VPN by UID. Never bindSocket() to the VPN interface and never
+        // call VpnService.protect(), which would bypass the VPN.
         val remote = Socket()
         openSockets.add(remote)
         SocketRelay.tuneSocket(remote, readTimeoutMs)
         try {
             remote.connect(InetSocketAddress(resolved, port), CONNECT_TIMEOUT_MS)
             SocketRelay.tuneSocket(remote, readTimeoutMs)
+            ProxyStateStore.recordOutboundSocket(remote.localAddress?.hostAddress)
             return remote
         } catch (e: Exception) {
+            logger.error("HTTP", "Upstream connect $host:$port failed — \${SocketErrors.format(e)}")
             openSockets.remove(remote)
             runCatching { remote.close() }
             throw e
@@ -1689,7 +1877,9 @@ class HttpProxyServer(
       content: `package ${pkg}.proxy
 
 import ${pkg}.core.DnsCache
+import ${pkg}.core.ProxyStateStore
 import ${pkg}.core.SessionLogger
+import ${pkg}.core.SocketErrors
 import ${pkg}.core.TrafficMeter
 import ${pkg}.model.ServerKind
 import java.io.DataInputStream
@@ -1799,8 +1989,12 @@ class SocksProxyServer(
                 SOCKS4_VERSION -> handleSocks4(client, input, output)
                 else -> logger.warn("SOCKS", "Unsupported SOCKS version: $version")
             }
-        } catch (_: Exception) {
-            // Avoid hot-path logging overhead on normal disconnects
+        } catch (_: java.io.EOFException) {
+            // Normal client EOF
+        } catch (e: Exception) {
+            if (isRunning) {
+                logger.error("SOCKS", "Connection failed — \${SocketErrors.format(e)}")
+            }
         } finally {
             openSockets.remove(client)
             runCatching { client.close() }
@@ -1873,16 +2067,20 @@ class SocksProxyServer(
         }
         val targetPort = input.readUnsignedShort()
 
+        // Outbound sockets are created normally so Android routes them through the active
+        // VPN by UID. Never bindSocket() to the VPN interface and never call VpnService.protect().
         val remote = Socket()
         openSockets.add(remote)
         SocketRelay.tuneSocket(remote, 0)
         try {
             remote.connect(InetSocketAddress(resolvedAddress, targetPort), CONNECT_TIMEOUT_MS)
             SocketRelay.tuneSocket(remote, 0)
+            ProxyStateStore.recordOutboundSocket(remote.localAddress?.hostAddress)
             sendSocks5Reply(output, 0x00)
             // Simultaneous bidirectional copy with no read timeout
             SocketRelay.relay(client, remote, meter, ServerKind.SOCKS)
         } catch (e: Exception) {
+            logger.error("SOCKS5", "Connect \${resolvedAddress.hostAddress}:$targetPort failed — \${SocketErrors.format(e)}")
             runCatching { sendSocks5Reply(output, 0x04) }
             throw e
         } finally {
@@ -1917,16 +2115,20 @@ class SocksProxyServer(
             InetAddress.getByAddress(ipBytes)
         }
 
+        // Outbound sockets are created normally so Android routes them through the active
+        // VPN by UID. Never bindSocket() to the VPN interface and never call VpnService.protect().
         val remote = Socket()
         openSockets.add(remote)
         SocketRelay.tuneSocket(remote, 0)
         try {
             remote.connect(InetSocketAddress(resolvedAddress, targetPort), CONNECT_TIMEOUT_MS)
             SocketRelay.tuneSocket(remote, 0)
+            ProxyStateStore.recordOutboundSocket(remote.localAddress?.hostAddress)
             output.write(byteArrayOf(0x00, 0x5A, 0, 0, 0, 0, 0, 0))
             // Simultaneous bidirectional copy with no read timeout
             SocketRelay.relay(client, remote, meter, ServerKind.SOCKS)
         } catch (e: Exception) {
+            logger.error("SOCKS4", "Connect \${resolvedAddress.hostAddress}:$targetPort failed — \${SocketErrors.format(e)}")
             runCatching { output.write(byteArrayOf(0x00, 0x5B, 0, 0, 0, 0, 0, 0)) }
             throw e
         } finally {
@@ -1986,6 +2188,7 @@ class SocksProxyServer(
       content: `package ${pkg}.proxy
 
 import ${pkg}.core.SessionLogger
+import ${pkg}.core.SocketErrors
 import ${pkg}.core.TrafficMeter
 import ${pkg}.model.ServerKind
 import java.io.BufferedReader
@@ -2143,8 +2346,12 @@ class PacHttpServer(
             val bytes = response.toByteArray(Charsets.UTF_8)
             client.getOutputStream().write(bytes)
             meter.addReceived(ServerKind.PAC, bytes.size.toLong())
-        } catch (_: Exception) {
-            // Normal disconnect
+        } catch (_: java.io.EOFException) {
+            // Normal client EOF
+        } catch (e: Exception) {
+            if (isRunning) {
+                logger.error("PAC", "Request failed — \${SocketErrors.format(e)}")
+            }
         } finally {
             openSockets.remove(client)
             runCatching { client.close() }
@@ -2267,6 +2474,7 @@ function copyText(id,btn){
       description: 'Client-tab test runner that opens a real socket through an upstream HTTP, SOCKS5, or SOCKS4 proxy and returns status, latency, and response preview.',
       content: `package ${pkg}.proxy
 
+import ${pkg}.core.SocketErrors
 import ${pkg}.model.UpstreamTestResult
 import ${pkg}.model.UpstreamType
 import kotlinx.coroutines.Dispatchers
@@ -2425,9 +2633,244 @@ object UpstreamProxyTester {
                 statusLine = "Connection failed",
                 latencyMs = System.currentTimeMillis() - startedAt,
                 bodyPreview = "",
-                error = e.message ?: e.javaClass.simpleName
+                error = SocketErrors.format(e)
             )
         }
+    }
+}
+`,
+    },
+    {
+      path: `${base}/proxy/ProxySelfTester.kt`,
+      language: 'kotlin',
+      category: 'kotlin',
+      description: 'Built-in 3-step self-test: (1) TCP connect to listener LAN IP:port, (2) HTTP request through proxy, (3) fetch public IP through proxy, reporting exact errno on failure.',
+      content: `package ${pkg}.proxy
+
+import ${pkg}.core.LatinDigits
+import ${pkg}.core.ProxyStateStore
+import ${pkg}.core.SocketErrors
+import ${pkg}.model.SelfTestReport
+import ${pkg}.model.SelfTestStep
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.text.SimpleDateFormat
+import java.util.Base64
+import java.util.Date
+import java.util.Locale
+
+object ProxySelfTester {
+    private const val TIMEOUT_MS = 8_000
+    private val IPV4_PATTERN = Regex("\\\\b(\\\\d{1,3}(?:\\\\.\\\\d{1,3}){3})\\\\b")
+
+    suspend fun run(
+        lanIp: String,
+        port: Int,
+        authEnabled: Boolean,
+        username: String,
+        password: String
+    ): SelfTestReport = withContext(Dispatchers.IO) {
+        val cleanIp = LatinDigits.formatIp(lanIp.trim())
+        val portStr = LatinDigits.formatInt(port)
+        val steps = mutableListOf<SelfTestStep>()
+
+        val authHeader = if (authEnabled && username.isNotEmpty()) {
+            val token = Base64.getEncoder()
+                .encodeToString("$username:$password".toByteArray(Charsets.UTF_8))
+            "Proxy-Authorization: Basic $token\\r\\n"
+        } else ""
+
+        // Step 1: TCP connect to the listener's own LAN IP and port
+        val t1 = System.currentTimeMillis()
+        val step1Ok = try {
+            Socket().use { sock ->
+                sock.tcpNoDelay = true
+                sock.connect(InetSocketAddress(cleanIp, port), 5_000)
+            }
+            val ms = System.currentTimeMillis() - t1
+            steps.add(
+                SelfTestStep(
+                    name = "1. TCP listener",
+                    passed = true,
+                    detail = "Connected to $cleanIp:$portStr",
+                    latencyMs = ms
+                )
+            )
+            true
+        } catch (e: Exception) {
+            val ms = System.currentTimeMillis() - t1
+            val detail = SocketErrors.format(e)
+            ProxyStateStore.logger.error("SELF-TEST", "Step 1 TCP $cleanIp:$portStr failed — $detail")
+            steps.add(
+                SelfTestStep(
+                    name = "1. TCP listener",
+                    passed = false,
+                    detail = detail,
+                    latencyMs = ms
+                )
+            )
+            false
+        }
+
+        if (!step1Ok) {
+            return@withContext finish(
+                steps,
+                "Listener fault: cannot reach $cleanIp:$portStr. Verify HTTP proxy is started and bound to LAN."
+            )
+        }
+
+        // Step 2: Real HTTP request through the proxy to a known host
+        val t2 = System.currentTimeMillis()
+        val step2Ok = try {
+            val statusLine = sendProxiedGet(cleanIp, port, "http://example.com/", "example.com", authHeader).first
+            val ms = System.currentTimeMillis() - t2
+            val ok = statusLine.contains(" 200") || statusLine.contains(" 301") || statusLine.contains(" 302")
+            if (!ok) {
+                ProxyStateStore.logger.error("SELF-TEST", "Step 2 HTTP returned: $statusLine")
+            }
+            steps.add(
+                SelfTestStep(
+                    name = "2. HTTP via proxy",
+                    passed = ok,
+                    detail = if (ok) "example.com → $statusLine" else "Unexpected status: $statusLine",
+                    latencyMs = ms
+                )
+            )
+            ok
+        } catch (e: Exception) {
+            val ms = System.currentTimeMillis() - t2
+            val detail = SocketErrors.format(e)
+            ProxyStateStore.logger.error("SELF-TEST", "Step 2 HTTP failed — $detail")
+            steps.add(
+                SelfTestStep(
+                    name = "2. HTTP via proxy",
+                    passed = false,
+                    detail = detail,
+                    latencyMs = ms
+                )
+            )
+            false
+        }
+
+        if (!step2Ok) {
+            return@withContext finish(
+                steps,
+                "Tunnel / upstream fault: listener accepted TCP, but proxied HTTP request failed."
+            )
+        }
+
+        // Step 3: Fetch public IP through the proxy
+        val t3 = System.currentTimeMillis()
+        val step3Ok = try {
+            val (statusLine, body) = sendProxiedGet(
+                cleanIp, port, "http://api.ipify.org/?format=text", "api.ipify.org", authHeader
+            )
+            val ms = System.currentTimeMillis() - t3
+            val ip = IPV4_PATTERN.find(body)?.value
+            if (ip != null) {
+                val formatted = LatinDigits.formatIp(ip)
+                ProxyStateStore.setPublicIp(formatted)
+                steps.add(
+                    SelfTestStep(
+                        name = "3. Public IP via proxy",
+                        passed = true,
+                        detail = "Exit IP: $formatted ($statusLine)",
+                        latencyMs = ms
+                    )
+                )
+                true
+            } else {
+                val detail = "No IPv4 in response ($statusLine)"
+                ProxyStateStore.logger.error("SELF-TEST", "Step 3 public IP failed — $detail")
+                steps.add(
+                    SelfTestStep(
+                        name = "3. Public IP via proxy",
+                        passed = false,
+                        detail = detail,
+                        latencyMs = ms
+                    )
+                )
+                false
+            }
+        } catch (e: Exception) {
+            val ms = System.currentTimeMillis() - t3
+            val detail = SocketErrors.format(e)
+            ProxyStateStore.logger.error("SELF-TEST", "Step 3 public IP failed — $detail")
+            steps.add(
+                SelfTestStep(
+                    name = "3. Public IP via proxy",
+                    passed = false,
+                    detail = detail,
+                    latencyMs = ms
+                )
+            )
+            false
+        }
+
+        return@withContext if (step3Ok) {
+            val egress = ProxyStateStore.state.value.egress
+            val pathNote = if (egress.interfaceName != null) {
+                " via \${egress.interfaceName}\${if (egress.isVpn) " (VPN)" else ""}"
+            } else ""
+            finish(steps, "Proxy & tunnel OK$pathNote. If PC still fails, check VPN LAN access or client config.")
+        } else {
+            finish(steps, "Partial fault: HTTP reached example.com, but public IP lookup failed.")
+        }
+    }
+
+    private fun sendProxiedGet(
+        proxyIp: String,
+        proxyPort: Int,
+        url: String,
+        hostHeader: String,
+        authHeader: String
+    ): Pair<String, String> {
+        Socket().use { socket ->
+            socket.tcpNoDelay = true
+            socket.soTimeout = TIMEOUT_MS
+            socket.connect(InetSocketAddress(proxyIp, proxyPort), 5_000)
+
+            val out = socket.getOutputStream()
+            val req = "GET $url HTTP/1.1\\r\\n" +
+                "Host: $hostHeader\\r\\n" +
+                authHeader +
+                "User-Agent: ProxyRelay-SelfTest/1.0\\r\\n" +
+                "Connection: close\\r\\n\\r\\n"
+            out.write(req.toByteArray(Charsets.ISO_8859_1))
+            out.flush()
+
+            val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.ISO_8859_1))
+            val statusLine = reader.readLine() ?: throw IllegalStateException("Empty HTTP response from proxy")
+            // Skip headers
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+            }
+            val body = buildString {
+                var lines = 0
+                while (lines < 16) {
+                    val line = reader.readLine() ?: break
+                    append(line).append("\\n")
+                    lines++
+                }
+            }.trim()
+            return statusLine to body
+        }
+    }
+
+    private fun finish(steps: List<SelfTestStep>, summary: String): SelfTestReport {
+        val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        ProxyStateStore.logger.info("SELF-TEST", summary)
+        return SelfTestReport(
+            running = false,
+            steps = steps,
+            summary = summary,
+            completedAt = ts
+        )
     }
 }
 `,
@@ -2805,12 +3248,21 @@ class ProxyForegroundService : Service() {
 
     private fun syncServersWithPrefs(forceRebind: Boolean, rebindKind: ServerKind? = null) {
         val prefs = ProxyPreferences(this)
-        val availableIps = NetworkMonitor.discoverIpv4Addresses().map { it.ipAddress }.toSet()
+        val discovered = NetworkMonitor.discoverIpv4Addresses()
+        val availableIps = discovered.map { it.ipAddress }.toSet()
 
         // HTTP Proxy
         if (prefs.httpEnabled) {
             val bindIp = prefs.httpBindAddress.ifBlank { "0.0.0.0" }
-            if (prefs.httpPowerSave && bindIp != "0.0.0.0" && bindIp !in availableIps) {
+            if (NetworkMonitor.isVpnAddress(bindIp, discovered)) {
+                httpServer?.stop()
+                httpServer = null
+                mdnsBroadcaster?.unregister(ServerKind.HTTP)
+                val msg = "Refused VPN bind on $bindIp — clients on hotspot/Wi-Fi cannot route to a VPN tunnel address. Select a LAN interface."
+                ProxyStateStore.setStatus(ServerKind.HTTP, ServerStatus.ERROR, msg)
+                ProxyStateStore.setSystemNotice(this, "HTTP: $msg", needsRestart = false)
+                ProxyStateStore.logger.error("HTTP", msg)
+            } else if (prefs.httpPowerSave && bindIp != "0.0.0.0" && bindIp !in availableIps) {
                 httpServer?.stop()
                 httpServer = null
                 mdnsBroadcaster?.unregister(ServerKind.HTTP)
@@ -2868,7 +3320,15 @@ class ProxyForegroundService : Service() {
         // SOCKS5/4 Proxy
         if (prefs.socksEnabled) {
             val bindIp = prefs.socksBindAddress.ifBlank { "0.0.0.0" }
-            if (prefs.socksPowerSave && bindIp != "0.0.0.0" && bindIp !in availableIps) {
+            if (NetworkMonitor.isVpnAddress(bindIp, discovered)) {
+                socksServer?.stop()
+                socksServer = null
+                mdnsBroadcaster?.unregister(ServerKind.SOCKS)
+                val msg = "Refused VPN bind on $bindIp — clients on hotspot/Wi-Fi cannot route to a VPN tunnel address. Select a LAN interface."
+                ProxyStateStore.setStatus(ServerKind.SOCKS, ServerStatus.ERROR, msg)
+                ProxyStateStore.setSystemNotice(this, "SOCKS: $msg", needsRestart = false)
+                ProxyStateStore.logger.error("SOCKS", msg)
+            } else if (prefs.socksPowerSave && bindIp != "0.0.0.0" && bindIp !in availableIps) {
                 socksServer?.stop()
                 socksServer = null
                 mdnsBroadcaster?.unregister(ServerKind.SOCKS)
@@ -2926,7 +3386,15 @@ class ProxyForegroundService : Service() {
         // PAC Server
         if (prefs.pacEnabled) {
             val bindIp = prefs.pacBindAddress.ifBlank { "0.0.0.0" }
-            if (prefs.pacPowerSave && bindIp != "0.0.0.0" && bindIp !in availableIps) {
+            if (NetworkMonitor.isVpnAddress(bindIp, discovered)) {
+                pacServer?.stop()
+                pacServer = null
+                mdnsBroadcaster?.unregister(ServerKind.PAC)
+                val msg = "Refused VPN bind on $bindIp — clients on hotspot/Wi-Fi cannot route to a VPN tunnel address. Select a LAN interface."
+                ProxyStateStore.setStatus(ServerKind.PAC, ServerStatus.ERROR, msg)
+                ProxyStateStore.setSystemNotice(this, "PAC: $msg", needsRestart = false)
+                ProxyStateStore.logger.error("PAC", msg)
+            } else if (prefs.pacPowerSave && bindIp != "0.0.0.0" && bindIp !in availableIps) {
                 pacServer?.stop()
                 pacServer = null
                 mdnsBroadcaster?.unregister(ServerKind.PAC)

@@ -568,6 +568,9 @@ dependencies {
     <string name="checklist_vpn_btn">Open VPN settings</string>
 
     <string name="section_proxy_details">Proxy Details</string>
+    <string name="section_egress_path">Egress Path</string>
+    <string name="section_self_test">Built-in Self-Test</string>
+    <string name="action_run_self_test">Run self-test</string>
     <string name="section_ip_addresses">IP Addresses</string>
     <string name="section_client_setup">Client Setup</string>
     <string name="setup_mode_automatic">Automatic</string>
@@ -1840,6 +1843,148 @@ dependencies {
                     android:textColor="@color/text_secondary"
                     android:textDirection="ltr"
                     android:textSize="12sp" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Egress Path Card -->
+        <com.google.android.material.card.MaterialCardView
+            style="@style/Widget.ProxyRelay.Card"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/section_egress_path"
+                    android:textColor="@color/text_primary"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/txtEgressInterface"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:fontFamily="monospace"
+                    android:text="Outbound socket: Waiting for traffic"
+                    android:textColor="@color/text_secondary"
+                    android:textDirection="ltr"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/txtEgressPublicIp"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:fontFamily="monospace"
+                    android:text="Public IP: Not measured yet"
+                    android:textColor="@color/text_secondary"
+                    android:textDirection="ltr"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/txtEgressStatus"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="Outbound sockets use default UID routing (no bindSocket, no VpnService.protect)."
+                    android:textColor="@color/text_muted"
+                    android:textSize="11sp" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Built-in 3-Step Self-Test Card -->
+        <com.google.android.material.card.MaterialCardView
+            style="@style/Widget.ProxyRelay.Card"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/section_self_test"
+                        android:textColor="@color/text_primary"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+
+                    <ProgressBar
+                        android:id="@+id/progressSelfTest"
+                        style="?android:attr/progressBarStyleSmall"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="8dp"
+                        android:visibility="gone" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnRunSelfTest"
+                        style="@style/Widget.Material3.Button.TonalButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/action_run_self_test" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/txtSelfTestStep1"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:fontFamily="monospace"
+                    android:text="1. TCP listener: Not run"
+                    android:textColor="@color/text_secondary"
+                    android:textDirection="ltr"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/txtSelfTestStep2"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:fontFamily="monospace"
+                    android:text="2. HTTP via proxy: Not run"
+                    android:textColor="@color/text_secondary"
+                    android:textDirection="ltr"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/txtSelfTestStep3"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:fontFamily="monospace"
+                    android:text="3. Public IP via proxy: Not run"
+                    android:textColor="@color/text_secondary"
+                    android:textDirection="ltr"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/txtSelfTestSummary"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="Runs on this phone to isolate listener, tunnel, or client faults."
+                    android:textColor="@color/text_muted"
+                    android:textSize="11sp" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

@@ -60,7 +60,7 @@ const INITIAL_INTERFACES: NetworkIface[] = [
 const KIND_LABELS: Record<NetworkIface['kind'], string> = {
   hotspot: 'Hotspot',
   wifi: 'Wi-Fi',
-  vpn: 'VPN Tunnel',
+  vpn: 'VPN Tunnel · Not shareable',
   cellular: 'Cellular',
 };
 
@@ -195,6 +195,15 @@ export function PhonePreview({ config }: PhonePreviewProps) {
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<UpstreamTestResult | null>(null);
 
+  // Built-in 3-step Self-Test & Egress Path state
+  const [egressPublicIp, setEgressPublicIp] = useState<string | null>(null);
+  const [selfTestRunning, setSelfTestRunning] = useState(false);
+  const [selfTestSteps, setSelfTestSteps] = useState<
+    Array<{ name: string; passed: boolean; detail: string; latencyMs: number }>
+  >([]);
+  const [selfTestSummary, setSelfTestSummary] = useState<string | null>(null);
+  const [selfTestCompletedAt, setSelfTestCompletedAt] = useState<string | null>(null);
+
   useEffect(() => {
     setHttpSrv((prev) => ({ ...prev, port: String(config.httpPort) }));
   }, [config.httpPort]);
@@ -217,8 +226,23 @@ export function PhonePreview({ config }: PhonePreviewProps) {
     [interfaces]
   );
 
-  const primaryIp = activeIfaces[0]?.ip ?? '0.0.0.0';
+  const shareableIfaces = useMemo(
+    () => activeIfaces.filter((iface) => iface.kind !== 'vpn'),
+    [activeIfaces]
+  );
+
+  const primaryIp =
+    shareableIfaces.find((i) => i.kind === 'hotspot')?.ip ??
+    shareableIfaces[0]?.ip ??
+    '127.0.0.1';
   const hasVpn = interfaces.some((i) => i.id === 'tun0' && i.active);
+  const vpnIpSet = useMemo(
+    () => new Set(interfaces.filter((i) => i.kind === 'vpn').map((i) => i.ip)),
+    [interfaces]
+  );
+  const egressIface = hasVpn
+    ? { name: 'tun0', ip: '10.8.0.2', isVpn: true }
+    : { name: 'rmnet0', ip: '100.68.14.9', isVpn: false };
 
   const addLog = (tag: LogEntry['tag'], level: LogEntry['level'], message: string) => {
     setLogs((prev) => [
@@ -403,13 +427,17 @@ export function PhonePreview({ config }: PhonePreviewProps) {
   const openEditSheet = (kind: 'HTTP' | 'SOCKS' | 'PAC') => {
     const current = kind === 'HTTP' ? httpSrv : kind === 'SOCKS' ? socksSrv : pacSrv;
     const defaultIface =
-      activeIfaces.find((i) => i.kind === 'hotspot') ??
-      activeIfaces.find((i) => i.kind === 'wifi') ??
-      activeIfaces[0];
+      shareableIfaces.find((i) => i.kind === 'hotspot') ??
+      shareableIfaces.find((i) => i.kind === 'wifi') ??
+      shareableIfaces[0];
+    const currentIsVpn = vpnIpSet.has(current.bindIp);
     setEditingKind(kind);
     setEditDraft({
       ...current,
-      bindIp: current.bindIp || defaultIface?.ip || '0.0.0.0',
+      bindIp:
+        current.bindIp && current.bindIp !== '0.0.0.0' && !currentIsVpn
+          ? current.bindIp
+          : defaultIface?.ip || '0.0.0.0',
     });
     setEditTestResult(null);
     setEditTesting(false);
@@ -474,6 +502,13 @@ export function PhonePreview({ config }: PhonePreviewProps) {
 
   const saveEditSheet = () => {
     if (!editingKind || !editDraft) return;
+    if (vpnIpSet.has(editDraft.bindIp)) {
+      setEditTestResult({
+        ok: false,
+        message: `Cannot bind listener to VPN interface ${editDraft.bindIp}. Clients on hotspot/Wi-Fi cannot route to a 10.x tunnel address.`,
+      });
+      return;
+    }
     const portNum = Number.parseInt(editDraft.port, 10);
     if (Number.isNaN(portNum) || portNum < 1 || portNum > 65535) {
       setEditTestResult({ ok: false, message: 'Port must be 1–65535.' });
@@ -636,6 +671,82 @@ export function PhonePreview({ config }: PhonePreviewProps) {
       });
       addLog('CLIENT', 'info', `${upstreamType} test ${upstreamHost}:${portNum} -> 200 OK (${latency} ms)`);
     }, 520);
+  };
+
+  const runBuiltInSelfTest = () => {
+    const targetIp =
+      httpSrv.bindIp && httpSrv.bindIp !== '0.0.0.0' && !vpnIpSet.has(httpSrv.bindIp)
+        ? httpSrv.bindIp
+        : primaryIp;
+    const port = httpSrv.port || String(config.httpPort);
+    setSelfTestRunning(true);
+    setSelfTestSteps([]);
+    setSelfTestSummary(`Testing ${targetIp}:${port}...`);
+    setSelfTestCompletedAt(null);
+
+    window.setTimeout(() => {
+      // Step 1: TCP connect to listener's own LAN IP:port
+      if (!localNetGranted) {
+        const err = `SecurityException: Permission denied on ${targetIp}:${port} [errno=13 EACCES]`;
+        setSelfTestSteps([{ name: '1. TCP listener', passed: false, detail: err, latencyMs: 4 }]);
+        setSelfTestSummary(
+          `Listener fault: OS blocked local socket bind on ${targetIp}:${port}. Grant local network permissions.`
+        );
+        setSelfTestRunning(false);
+        setSelfTestCompletedAt(formatTime());
+        addLog('SELF-TEST', 'error', `Step 1 failed — ${err}`);
+        return;
+      }
+      if (httpSrv.status !== 'running') {
+        const err = `ConnectException: failed to connect to /${targetIp} (port ${port}) [errno=111 ECONNREFUSED]`;
+        setSelfTestSteps([{ name: '1. TCP listener', passed: false, detail: err, latencyMs: 3 }]);
+        setSelfTestSummary(
+          `Listener fault: cannot reach ${targetIp}:${port}. Verify HTTP proxy is started and bound to LAN.`
+        );
+        setSelfTestRunning(false);
+        setSelfTestCompletedAt(formatTime());
+        addLog('SELF-TEST', 'error', `Step 1 failed — ${err}`);
+        return;
+      }
+
+      const step1 = {
+        name: '1. TCP listener',
+        passed: true,
+        detail: `Connected to ${targetIp}:${port}`,
+        latencyMs: 2 + Math.round(Math.random() * 4),
+      };
+      setSelfTestSteps([step1]);
+
+      window.setTimeout(() => {
+        // Step 2: Real HTTP request through the proxy to example.com
+        const step2 = {
+          name: '2. HTTP via proxy',
+          passed: true,
+          detail: 'example.com → HTTP/1.1 200 OK',
+          latencyMs: 38 + Math.round(Math.random() * 46),
+        };
+        setSelfTestSteps([step1, step2]);
+
+        window.setTimeout(() => {
+          // Step 3: Fetch public IP through the proxy
+          const exitIp = hasVpn ? '185.212.149.74' : '100.68.14.9';
+          setEgressPublicIp(exitIp);
+          const step3 = {
+            name: '3. Public IP via proxy',
+            passed: true,
+            detail: `Exit IP: ${exitIp} (HTTP/1.1 200 OK)`,
+            latencyMs: 42 + Math.round(Math.random() * 58),
+          };
+          setSelfTestSteps([step1, step2, step3]);
+          const pathNote = hasVpn ? ' via tun0 (VPN)' : ' via rmnet0 (Direct)';
+          const summary = `Proxy & tunnel OK${pathNote}. If PC still fails, check VPN LAN access or client config.`;
+          setSelfTestSummary(summary);
+          setSelfTestRunning(false);
+          setSelfTestCompletedAt(formatTime());
+          addLog('SELF-TEST', 'info', summary);
+        }, 280);
+      }, 260);
+    }, 240);
   };
 
   const activePortsLabel = [
@@ -1457,6 +1568,76 @@ export function PhonePreview({ config }: PhonePreviewProps) {
                         </div>
                       </div>
 
+                      {/* Egress Path Card */}
+                      <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
+                        <h3 className="text-xs font-semibold text-[#0F172A]">Egress Path</h3>
+                        <div dir="ltr" className="mt-1.5 space-y-1 font-mono text-[11px] tabular-nums">
+                          <div className={hasVpn ? 'text-[#15803D]' : 'text-[#B45309]'}>
+                            Outbound socket: {egressIface.name} ({egressIface.ip}) ·{' '}
+                            {hasVpn ? 'VPN tunnel' : 'Direct (no VPN)'}
+                          </div>
+                          <div className="text-[#475569]">
+                            Public IP:{' '}
+                            {egressPublicIp ? egressPublicIp : 'Not measured yet (run self-test)'}
+                          </div>
+                        </div>
+                        <p className="mt-1.5 text-[10px] leading-relaxed text-[#64748B]">
+                          Outbound sockets use default UID routing (no bindSocket, no
+                          VpnService.protect).
+                        </p>
+                      </div>
+
+                      {/* Built-in 3-Step Self-Test Card */}
+                      <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <h3 className="text-xs font-semibold text-[#0F172A]">
+                            Built-in Self-Test
+                          </h3>
+                          <button
+                            type="button"
+                            onClick={runBuiltInSelfTest}
+                            disabled={selfTestRunning}
+                            className="h-7 rounded-md border border-[#CBD5E1] bg-white px-2.5 text-[11px] font-medium text-[#0F172A] hover:bg-[#F1F5F9] disabled:opacity-60 cursor-pointer shrink-0"
+                          >
+                            {selfTestRunning ? 'Running...' : 'Run self-test'}
+                          </button>
+                        </div>
+                        <div
+                          dir="ltr"
+                          className="mt-2 space-y-1 font-mono text-[10px] leading-relaxed tabular-nums"
+                        >
+                          {[
+                            '1. TCP listener: Not run',
+                            '2. HTTP via proxy: Not run',
+                            '3. Public IP via proxy: Not run',
+                          ].map((fallback, idx) => {
+                            const step = selfTestSteps[idx];
+                            if (!step) {
+                              return (
+                                <div key={idx} className="text-[#64748B]">
+                                  {selfTestRunning ? `${idx + 1}. Testing...` : fallback}
+                                </div>
+                              );
+                            }
+                            return (
+                              <div
+                                key={idx}
+                                className={step.passed ? 'text-[#15803D]' : 'text-[#B91C1C]'}
+                              >
+                                {step.passed ? 'PASS' : 'FAIL'} · {step.name} ({step.latencyMs} ms)
+                                {' — '}
+                                {step.detail}
+                              </div>
+                            );
+                          })}
+                        </div>
+                        <p className="mt-2 text-[10px] leading-relaxed text-[#475569]">
+                          {selfTestSummary
+                            ? `${selfTestSummary}${selfTestCompletedAt ? ` [${selfTestCompletedAt}]` : ''}`
+                            : 'Runs on this phone to isolate listener, tunnel, or client faults.'}
+                        </p>
+                      </div>
+
                       {/* IP Addresses */}
                       <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
                         <div className="flex items-center justify-between">
@@ -1528,13 +1709,13 @@ export function PhonePreview({ config }: PhonePreviewProps) {
                               On Windows: Settings, Network &amp; Internet, Proxy, Use setup script.
                             </p>
 
-                            {activeIfaces.length === 0 ? (
+                            {shareableIfaces.length === 0 ? (
                               <p className="text-xs text-[#64748B]">
                                 Enable Wi-Fi or Hotspot to generate PAC URLs.
                               </p>
                             ) : (
                               <div className="divide-y divide-[#F1F5F9]">
-                                {activeIfaces.map((iface) => {
+                                {shareableIfaces.map((iface) => {
                                   const url = `http://${iface.ip}:${pacSrv.port}/proxy.pac`;
                                   return (
                                     <div
@@ -1630,13 +1811,13 @@ export function PhonePreview({ config }: PhonePreviewProps) {
                             <p className="text-[11px] leading-relaxed text-[#475569]">
                               Type the IP and port into your other device&rsquo;s manual proxy settings.
                             </p>
-                            {activeIfaces.length === 0 ? (
+                            {shareableIfaces.length === 0 ? (
                               <p className="text-xs text-[#64748B]">
                                 Enable Wi-Fi or Hotspot to see manual proxy addresses.
                               </p>
                             ) : (
                               <div className="divide-y divide-[#F1F5F9]">
-                                {activeIfaces.map((iface) => {
+                                {shareableIfaces.map((iface) => {
                                   const endpoint = `${iface.ip}:${httpSrv.port}`;
                                   return (
                                     <div
@@ -1994,7 +2175,17 @@ export function PhonePreview({ config }: PhonePreviewProps) {
                 <span className="text-xs font-medium text-[#0F172A]">IP Address</span>
                 <select
                   value={editDraft.bindIp}
-                  onChange={(e) => setEditDraft((d) => (d ? { ...d, bindIp: e.target.value } : d))}
+                  onChange={(e) => {
+                    const nextIp = e.target.value;
+                    setEditDraft((d) => (d ? { ...d, bindIp: nextIp } : d));
+                    if (vpnIpSet.has(nextIp)) {
+                      setEditTestResult({
+                        ok: false,
+                        message:
+                          'VPN tunnel interface is not shareable. Select hotspot or Wi-Fi so LAN clients can connect.',
+                      });
+                    }
+                  }}
                   dir="ltr"
                   className="h-9 rounded-lg border border-[#CBD5E1] bg-white px-2.5 font-mono text-xs text-[#0F172A]"
                 >
@@ -2009,7 +2200,7 @@ export function PhonePreview({ config }: PhonePreviewProps) {
                         {editDraft.bindIp} (saved · offline)
                       </option>
                     )}
-                  <option value="0.0.0.0">0.0.0.0 (All interfaces)</option>
+                  <option value="0.0.0.0">0.0.0.0 (All LAN interfaces)</option>
                 </select>
               </label>
 

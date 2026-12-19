@@ -62,6 +62,57 @@ export function BuildGuide({ config }: BuildGuideProps) {
         </p>
       </section>
 
+      {/* Tunnel Path & Diagnostics */}
+      <section className="rounded-xl border border-[#E2E8F0] bg-white p-6">
+        <h2 className="text-base font-semibold text-[#0F172A]">Tunnel Path &amp; Diagnostics</h2>
+        <ol className="mt-3 space-y-2 text-sm leading-relaxed text-[#334155]">
+          <li className="flex gap-3">
+            <span className="w-6 shrink-0 font-mono text-xs font-medium text-[#2563EB]">01.</span>
+            <span>
+              <strong>Normal UID-routed outbound sockets:</strong> outbound sockets are created via
+              standard <code className="font-mono text-xs">Socket()</code> calls so Android routes
+              them through the active VPN by UID. Never calls{' '}
+              <code className="font-mono text-xs">bindSocket()</code> or{' '}
+              <code className="font-mono text-xs">VpnService.protect()</code>.
+            </span>
+          </li>
+          <li className="flex gap-3">
+            <span className="w-6 shrink-0 font-mono text-xs font-medium text-[#2563EB]">02.</span>
+            <span>
+              <strong>LAN-only listeners:</strong> defaults to hotspot, falls back to Wi-Fi, marks
+              VPN interfaces as <strong>Not shareable</strong>, and refuses binding listeners to a
+              tunnel address.
+            </span>
+          </li>
+          <li className="flex gap-3">
+            <span className="w-6 shrink-0 font-mono text-xs font-medium text-[#2563EB]">03.</span>
+            <span>
+              <strong>Built-in 3-step self-test (<code className="font-mono text-xs">ProxySelfTester.kt</code>):</strong>{' '}
+              tests TCP to the listener&rsquo;s LAN IP:port, sends a real HTTP request through the
+              proxy, and fetches the public IP through the proxy to isolate listener, tunnel, or
+              client faults.
+            </span>
+          </li>
+          <li className="flex gap-3">
+            <span className="w-6 shrink-0 font-mono text-xs font-medium text-[#2563EB]">04.</span>
+            <span>
+              <strong>Live Egress Path:</strong> records{' '}
+              <code className="font-mono text-xs">remote.localAddress</code> on each outbound
+              connect and pairs it with the public exit IP so you can confirm traffic exits via VPN.
+            </span>
+          </li>
+          <li className="flex gap-3">
+            <span className="w-6 shrink-0 font-mono text-xs font-medium text-[#2563EB]">05.</span>
+            <span>
+              <strong>Exact errno logging (<code className="font-mono text-xs">SocketErrors.kt</code>):</strong>{' '}
+              extracts the exception class, message, and numeric/symbolic{' '}
+              <code className="font-mono text-xs">errno</code> from{' '}
+              <code className="font-mono text-xs">ErrnoException</code> on every failed connection.
+            </span>
+          </li>
+        </ol>
+      </section>
+
       {/* Brand Identity & App Icons */}
       <section className="rounded-xl border border-[#E2E8F0] bg-white p-6">
         <h2 className="text-base font-semibold text-[#0F172A]">App Identity, Icons &amp; Theme</h2>
