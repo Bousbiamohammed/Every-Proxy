@@ -15,7 +15,7 @@ export function generateKotlinUiAndTests(config: ProjectConfig): GeneratedFile[]
       path: `${base}/ProxyRelayApp.kt`,
       language: 'kotlin',
       category: 'kotlin',
-      description: 'Application entry point registering notification channel and initializing state store.',
+      description: 'Application entry point registering notification channel and loading honest persisted state.',
       content: `package ${pkg}
 
 import android.app.Application
@@ -27,7 +27,8 @@ import ${pkg}.core.ProxyStateStore
 class ProxyRelayApp : Application() {
     override fun onCreate() {
         super.onCreate()
-        ProxyStateStore.init(this)
+        // Honest initial state: service is not assumed alive until ProxyForegroundService starts
+        ProxyStateStore.loadFromPrefs(this, serviceIsRunning = false)
         createNotificationChannel()
     }
 
@@ -56,26 +57,19 @@ class ProxyRelayApp : Application() {
       path: `${base}/ui/MainActivity.kt`,
       language: 'kotlin',
       category: 'kotlin',
-      description: 'Single-activity host with MaterialToolbar, ViewPager2, and Server / Client tabs.',
+      description: 'Single-activity host with MaterialToolbar, ViewPager2 (Server / Client), and first-run launch of OemSetupActivity.',
       content: `package ${pkg}.ui
 
-import android.Manifest
-import android.content.pm.PackageManager
-import android.os.Build
+import android.content.Intent
 import android.os.Bundle
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
 import com.google.android.material.tabs.TabLayoutMediator
 import ${pkg}.R
+import ${pkg}.data.ProxyPreferences
 import ${pkg}.databinding.ActivityMainBinding
 
 class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
-
-    private val notificationPermission = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { /* Notification visibility handled gracefully by OS */ }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -90,19 +84,363 @@ class MainActivity : AppCompatActivity() {
             }
         }.attach()
 
-        requestNotificationPermissionIfNeeded()
+        val prefs = ProxyPreferences(this)
+        if (!prefs.oemGuideShown) {
+            startActivity(Intent(this, OemSetupActivity::class.java))
+        }
+    }
+}
+`,
+    },
+    {
+      path: `${base}/ui/OemSetupActivity.kt`,
+      language: 'kotlin',
+      category: 'kotlin',
+      description: 'First-run OEM killer guidance screen (Xiaomi HyperOS first, Samsung, Huawei, Oppo, Vivo). Shows the settings button only if the OEM intent resolves.',
+      content: `package ${pkg}.ui
+
+import android.os.Bundle
+import android.view.View
+import androidx.appcompat.app.AppCompatActivity
+import ${pkg}.core.OemSettingsHelper
+import ${pkg}.data.ProxyPreferences
+import ${pkg}.databinding.ActivityOemSetupBinding
+
+class OemSetupActivity : AppCompatActivity() {
+    private lateinit var binding: ActivityOemSetupBinding
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityOemSetupBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        val oemInfo = OemSettingsHelper.resolve(this)
+        binding.txtDetectedOem.text =
+            "Detected device: \${oemInfo.label}. Configure Autostart and No restrictions battery saver so Android does not kill the proxy in the background."
+
+        val resolvedIntent = oemInfo.intent
+        if (resolvedIntent != null) {
+            binding.btnOpenOemSettings.visibility = View.VISIBLE
+            binding.btnOpenOemSettings.setOnClickListener {
+                runCatching { startActivity(resolvedIntent) }
+            }
+        } else {
+            // Hide the button when no manufacturer-specific activity resolves
+            binding.btnOpenOemSettings.visibility = View.GONE
+        }
+
+        binding.btnContinue.setOnClickListener {
+            ProxyPreferences(this).oemGuideShown = true
+            finish()
+        }
     }
 
-    private fun requestNotificationPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        ProxyPreferences(this).oemGuideShown = true
+        super.onBackPressed()
+    }
+}
+`,
+    },
+    {
+      path: `${base}/core/LocalNetworkPermissions.kt`,
+      language: 'kotlin',
+      category: 'kotlin',
+      description: 'Checks and requests ACCESS_LOCAL_NETWORK, USE_LOOPBACK_INTERFACE, and NEARBY_WIFI_DEVICES on Android 14+ without breaking compileSdk 35 builds.',
+      content: `package ${pkg}.core
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
+
+object LocalNetworkPermissions {
+    // Use literal strings so the project compiles cleanly on compileSdk 35 while still
+    // handling Android 14+ and future Android 17+ local-network permission enforcement.
+    const val ACCESS_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
+    const val USE_LOOPBACK_INTERFACE = "android.permission.USE_LOOPBACK_INTERFACE"
+    const val NEARBY_WIFI_DEVICES = "android.permission.NEARBY_WIFI_DEVICES"
+
+    val ALL = arrayOf(
+        ACCESS_LOCAL_NETWORK,
+        USE_LOOPBACK_INTERFACE,
+        NEARBY_WIFI_DEVICES
+    )
+
+    data class Status(
+        val ready: Boolean,
+        val missingToRequest: Array<String>,
+        val detail: String
+    )
+
+    fun evaluate(context: Context, lastBindError: String?): Status {
+        if (!lastBindError.isNullOrBlank()) {
+            return Status(
+                ready = false,
+                missingToRequest = getMissingRuntimePermissions(context),
+                detail = "Binding to 0.0.0.0 was blocked: $lastBindError"
+            )
+        }
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            return Status(
+                ready = true,
+                missingToRequest = emptyArray(),
+                detail = "Android 13 or lower — local network binding is covered by INTERNET."
+            )
+        }
+
+        val missing = getMissingRuntimePermissions(context)
+        return if (missing.isEmpty()) {
+            Status(
+                ready = true,
+                missingToRequest = emptyArray(),
+                detail = "Local network permissions are granted or not enforced on this OS build."
+            )
+        } else {
+            Status(
+                ready = false,
+                missingToRequest = missing,
+                detail = "Missing: \${missing.joinToString(", ") { it.substringAfterLast('.') }}. Binding to 0.0.0.0 may be blocked."
+            )
+        }
+    }
+
+    private fun getMissingRuntimePermissions(context: Context): Array<String> {
+        val pm = context.packageManager
+        val missing = mutableListOf<String>()
+        for (perm in ALL) {
+            val recognizedByOs = runCatching {
+                pm.getPermissionInfo(perm, 0)
+                true
+            }.getOrDefault(false)
+            if (!recognizedByOs) continue
+
+            val granted = ContextCompat.checkSelfPermission(context, perm) ==
+                PackageManager.PERMISSION_GRANTED
             if (!granted) {
-                notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                missing.add(perm)
             }
         }
+        return missing.toTypedArray()
+    }
+}
+`,
+    },
+    {
+      path: `${base}/ui/SetupChecklistActivity.kt`,
+      language: 'kotlin',
+      category: 'kotlin',
+      description: 'Live green/red 4-item Setup Checklist screen for Battery/Autostart, Notifications, Android 14+ local network permissions, and VPN LAN access.',
+      content: `package ${pkg}.ui
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
+import android.view.View
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import com.google.android.material.card.MaterialCardView
+import ${pkg}.R
+import ${pkg}.core.LatinDigits
+import ${pkg}.core.LocalNetworkPermissions
+import ${pkg}.core.NetworkMonitor
+import ${pkg}.core.OemSettingsHelper
+import ${pkg}.core.ProxyStateStore
+import ${pkg}.data.ProxyPreferences
+import ${pkg}.databinding.ActivitySetupChecklistBinding
+
+class SetupChecklistActivity : AppCompatActivity() {
+    private lateinit var binding: ActivitySetupChecklistBinding
+    private lateinit var prefs: ProxyPreferences
+
+    private val notifLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            openNotificationSettings()
+        }
+        refreshChecklist()
+    }
+
+    private val localNetLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        refreshChecklist()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivitySetupChecklistBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+        prefs = ProxyPreferences(this)
+
+        binding.toolbarChecklist.setNavigationOnClickListener { finish() }
+
+        binding.btnFixBattery.setOnClickListener { openBatterySettings() }
+
+        binding.btnFixNotifications.setOnClickListener {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                openNotificationSettings()
+            }
+        }
+
+        binding.btnFixLocalNet.setOnClickListener {
+            val status = LocalNetworkPermissions.evaluate(this, ProxyStateStore.state.value.localNetworkError)
+            if (status.missingToRequest.isNotEmpty()) {
+                localNetLauncher.launch(status.missingToRequest)
+            } else {
+                openAppDetailsSettings()
+            }
+        }
+
+        binding.switchVpnLanConfirmed.isChecked = prefs.vpnLanConfirmed
+        binding.switchVpnLanConfirmed.setOnCheckedChangeListener { _, checked ->
+            prefs.vpnLanConfirmed = checked
+            ProxyStateStore.setVpnLanConfirmed(checked)
+            refreshChecklist()
+        }
+
+        binding.btnOpenVpnSettings.setOnClickListener {
+            runCatching { startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }
+                .onFailure { openAppDetailsSettings() }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        ProxyStateStore.setVpnActive(NetworkMonitor.isVpnActive(this))
+        refreshChecklist()
+    }
+
+    private fun refreshChecklist() {
+        val state = ProxyStateStore.state.value
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val isXiaomiFamily = Build.MANUFACTURER.lowercase().let {
+            it.contains("xiaomi") || it.contains("redmi") || it.contains("poco")
+        }
+
+        // 1. Battery (+ Xiaomi/Redmi/POCO Autostart note)
+        val batteryReady = pm.isIgnoringBatteryOptimizations(packageName)
+        applyCardState(binding.cardCheckBattery, binding.txtStatusBattery, batteryReady)
+        binding.txtDetailBattery.text = buildString {
+            if (batteryReady) {
+                append("Battery optimisation is set to Unrestricted for this app.")
+            } else {
+                append("Open this app's battery settings and choose Unrestricted so Doze does not suspend sockets.")
+            }
+            if (isXiaomiFamily) {
+                append("\\nXiaomi / Redmi / POCO: also enable Autostart and lock this app in Recents.")
+            }
+        }
+        binding.btnFixBattery.text = if (batteryReady) {
+            "Review battery settings"
+        } else {
+            getString(R.string.checklist_battery_btn)
+        }
+
+        val oemIntent = if (isXiaomiFamily) OemSettingsHelper.resolve(this).intent else null
+        if (oemIntent != null) {
+            binding.btnBatteryAutostart.visibility = View.VISIBLE
+            binding.btnBatteryAutostart.setOnClickListener { runCatching { startActivity(oemIntent) } }
+        } else {
+            binding.btnBatteryAutostart.visibility = View.GONE
+        }
+
+        // 2. Notifications
+        val postGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        val notifEnabled = postGranted && NotificationManagerCompat.from(this).areNotificationsEnabled()
+        applyCardState(binding.cardCheckNotifications, binding.txtStatusNotifications, notifEnabled)
+        binding.txtDetailNotifications.text = if (notifEnabled) {
+            "Notifications are enabled — the persistent proxy status notification can be shown."
+        } else {
+            "Notifications are off. Android kills foreground proxy services that cannot show their notification."
+        }
+        binding.btnFixNotifications.text = if (!postGranted) {
+            getString(R.string.checklist_notif_btn_request)
+        } else {
+            getString(R.string.checklist_notif_btn_settings)
+        }
+
+        // 3. Local network permissions (Android 14+) + real 0.0.0.0 bind failure detection
+        val localNet = LocalNetworkPermissions.evaluate(this, state.localNetworkError)
+        applyCardState(binding.cardCheckLocalNet, binding.txtStatusLocalNet, localNet.ready)
+        binding.txtDetailLocalNet.text = localNet.detail
+        binding.btnFixLocalNet.visibility = if (localNet.ready) View.GONE else View.VISIBLE
+
+        // 4. VPN LAN access
+        val vpnReady = prefs.vpnLanConfirmed
+        applyCardState(binding.cardCheckVpn, binding.txtStatusVpn, vpnReady)
+        binding.txtDetailVpn.text = buildString {
+            if (state.vpnActive) {
+                append("Active VPN detected. ")
+            } else {
+                append("No active VPN detected right now. ")
+            }
+            append("Your VPN app must allow local network / LAN traffic, otherwise devices on the hotspot cannot reach the phone at all.")
+        }
+
+        val readyCount = listOf(batteryReady, notifEnabled, localNet.ready, vpnReady).count { it }
+        binding.txtChecklistSummary.text = "\${LatinDigits.formatInt(readyCount)} of 4 checks ready."
+    }
+
+    private fun applyCardState(
+        card: MaterialCardView,
+        statusLabel: android.widget.TextView,
+        ready: Boolean
+    ) {
+        if (ready) {
+            card.setCardBackgroundColor(ContextCompat.getColor(this, R.color.surface_ok_bg))
+            card.strokeColor = ContextCompat.getColor(this, R.color.surface_ok_stroke)
+            statusLabel.text = getString(R.string.checklist_status_ready)
+            statusLabel.setTextColor(ContextCompat.getColor(this, R.color.status_running))
+        } else {
+            card.setCardBackgroundColor(ContextCompat.getColor(this, R.color.surface_err_bg))
+            card.strokeColor = ContextCompat.getColor(this, R.color.surface_err_stroke)
+            statusLabel.text = getString(R.string.checklist_status_blocked)
+            statusLabel.setTextColor(ContextCompat.getColor(this, R.color.status_error))
+        }
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun openBatterySettings() {
+        val request = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+            data = Uri.parse("package:$packageName")
+        }
+        runCatching { startActivity(request) }
+            .onFailure { openAppDetailsSettings() }
+    }
+
+    private fun openNotificationSettings() {
+        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+        }
+        runCatching { startActivity(intent) }
+            .onFailure { openAppDetailsSettings() }
+    }
+
+    private fun openAppDetailsSettings() {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:$packageName")
+        }
+        runCatching { startActivity(intent) }
     }
 }
 `,
@@ -270,6 +608,86 @@ class CopyRowAdapter(
 `,
     },
     {
+      path: `${base}/core/QrCodeGenerator.kt`,
+      language: 'kotlin',
+      category: 'kotlin',
+      description: 'Generates QR code bitmaps using ZXing core for PAC and /setup URLs.',
+      content: `package ${pkg}.core
+
+import android.graphics.Bitmap
+import android.graphics.Color
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
+
+object QrCodeGenerator {
+    fun generate(content: String, sizePx: Int = 512): Bitmap {
+        val hints = mapOf(
+            EncodeHintType.MARGIN to 1,
+            EncodeHintType.CHARACTER_SET to "UTF-8"
+        )
+        val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
+        val pixels = IntArray(sizePx * sizePx)
+        for (y in 0 until sizePx) {
+            val offset = y * sizePx
+            for (x in 0 until sizePx) {
+                pixels[offset + x] = if (matrix[x, y]) Color.BLACK else Color.WHITE
+            }
+        }
+        return Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888).apply {
+            setPixels(pixels, 0, sizePx, 0, 0, sizePx, sizePx)
+        }
+    }
+}
+`,
+    },
+    {
+      path: `${base}/ui/PacUrlAdapter.kt`,
+      language: 'kotlin',
+      category: 'kotlin',
+      description: 'RecyclerView adapter rendering PAC URL rows with Copy and QR actions.',
+      content: `package ${pkg}.ui
+
+import android.view.LayoutInflater
+import android.view.ViewGroup
+import androidx.recyclerview.widget.RecyclerView
+import ${pkg}.databinding.ItemPacRowBinding
+
+data class PacUrlRow(val url: String, val meta: String)
+
+class PacUrlAdapter(
+    private val onCopy: (String) -> Unit,
+    private val onShowQr: (PacUrlRow) -> Unit
+) : RecyclerView.Adapter<PacUrlAdapter.Holder>() {
+
+    private var items: List<PacUrlRow> = emptyList()
+
+    fun submitList(rows: List<PacUrlRow>) {
+        items = rows
+        notifyDataSetChanged()
+    }
+
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
+        val binding = ItemPacRowBinding.inflate(LayoutInflater.from(parent.context), parent, false)
+        return Holder(binding)
+    }
+
+    override fun onBindViewHolder(holder: Holder, position: Int) {
+        val row = items[position]
+        holder.binding.txtPacUrl.text = row.url
+        holder.binding.txtPacMeta.text = row.meta
+        holder.binding.btnPacCopy.setOnClickListener { onCopy(row.url) }
+        holder.binding.btnPacQr.setOnClickListener { onShowQr(row) }
+        holder.binding.root.setOnClickListener { onCopy(row.url) }
+    }
+
+    override fun getItemCount(): Int = items.size
+
+    class Holder(val binding: ItemPacRowBinding) : RecyclerView.ViewHolder(binding.root)
+}
+`,
+    },
+    {
       path: `${base}/ui/SessionLogAdapter.kt`,
       language: 'kotlin',
       category: 'kotlin',
@@ -319,15 +737,18 @@ class SessionLogAdapter : RecyclerView.Adapter<SessionLogAdapter.Holder>() {
       path: `${base}/ui/ServerFragment.kt`,
       language: 'kotlin',
       category: 'kotlin',
-      description: 'Server tab fragment wiring all three server cards, separate HTTP/SOCKS auth, validation, live IPs, PAC URLs, traffic sparkline, connections, and session log.',
+      description: 'Server tab fragment enforcing runtime POST_NOTIFICATIONS before start, conditional battery optimisation card, start-on-boot toggle, honest system-killed status banner, OEM guide button, and live telemetry.',
       content: `package ${pkg}.ui
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
@@ -335,22 +756,28 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import ${pkg}.R
+import ${pkg}.core.LatinDigits
+import ${pkg}.core.LocalNetworkPermissions
 import ${pkg}.core.NetworkMonitor
 import ${pkg}.core.ProxyStateStore
+import ${pkg}.core.QrCodeGenerator
 import ${pkg}.data.ProxyPreferences
+import ${pkg}.databinding.DialogQrCodeBinding
 import ${pkg}.databinding.FragmentServerBinding
 import ${pkg}.model.ServerKind
 import ${pkg}.model.ServerStatus
 import ${pkg}.service.ProxyForegroundService
 import kotlinx.coroutines.launch
-import java.util.Locale
 
 class ServerFragment : Fragment() {
     private var _binding: FragmentServerBinding? = null
@@ -358,9 +785,25 @@ class ServerFragment : Fragment() {
 
     private lateinit var prefs: ProxyPreferences
     private lateinit var ipAdapter: CopyRowAdapter
-    private lateinit var pacAdapter: CopyRowAdapter
+    private lateinit var pacAdapter: PacUrlAdapter
+    private lateinit var manualAdapter: CopyRowAdapter
     private lateinit var logAdapter: SessionLogAdapter
     private var suppressToggleCallbacks = false
+    private var pendingStartKind: ServerKind? = null
+    private var currentSetupPageUrl: String = ""
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val pending = pendingStartKind
+        pendingStartKind = null
+        if (granted && pending != null) {
+            completeStart(pending)
+        } else if (!granted && pending != null) {
+            revertSwitch(pending)
+            toast("Notification permission is required to keep the proxy running on Android 13+")
+        }
+    }
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -376,7 +819,17 @@ class ServerFragment : Fragment() {
         prefs = ProxyPreferences(requireContext())
 
         ipAdapter = CopyRowAdapter { copyToClipboard("IP Address", it) }
-        pacAdapter = CopyRowAdapter { copyToClipboard("PAC URL", it) }
+        pacAdapter = PacUrlAdapter(
+            onCopy = { copyToClipboard("PAC URL", it) },
+            onShowQr = { row ->
+                showQrDialog(
+                    title = "PAC Auto-Config QR",
+                    url = row.url,
+                    hint = getString(R.string.setup_windows_hint)
+                )
+            }
+        )
+        manualAdapter = CopyRowAdapter { copyToClipboard("Proxy Address", it) }
         logAdapter = SessionLogAdapter()
 
         binding.rvIpAddresses.apply {
@@ -387,6 +840,10 @@ class ServerFragment : Fragment() {
             layoutManager = LinearLayoutManager(requireContext())
             adapter = pacAdapter
         }
+        binding.rvManualSetup.apply {
+            layoutManager = LinearLayoutManager(requireContext())
+            adapter = manualAdapter
+        }
         binding.rvSessionLog.apply {
             layoutManager = LinearLayoutManager(requireContext())
             adapter = logAdapter
@@ -394,26 +851,58 @@ class ServerFragment : Fragment() {
 
         populateInputs()
         wireControls()
+        ProxyStateStore.loadFromPrefs(requireContext())
         ProxyStateStore.setAddresses(NetworkMonitor.discoverIpv4Addresses())
+        refreshBatteryOptCard()
         observeState()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshBatteryOptCard()
+        ProxyStateStore.loadFromPrefs(requireContext())
+    }
+
+    private fun refreshBatteryOptCard() {
+        val ctx = requireContext()
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val isIgnoring = pm.isIgnoringBatteryOptimizations(ctx.packageName)
+        binding.cardBatteryOpt.visibility = if (isIgnoring) View.GONE else View.VISIBLE
+
+        val postGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        val notifReady = postGranted && NotificationManagerCompat.from(ctx).areNotificationsEnabled()
+        val localNetReady = LocalNetworkPermissions.evaluate(ctx, ProxyStateStore.state.value.localNetworkError).ready
+        val vpnReady = prefs.vpnLanConfirmed
+        val count = listOf(isIgnoring, notifReady, localNetReady, vpnReady).count { it }
+        binding.txtChecklistQuickStatus.text = if (count == 4) {
+            "4/4 checks ready"
+        } else {
+            "\${LatinDigits.formatInt(count)}/4 checks ready · tap to fix blockers"
+        }
     }
 
     private fun populateInputs() {
         val state = ProxyStateStore.state.value
-        binding.edtHttpPort.setText(state.http.port.toString())
+        LatinDigits.installPortFilter(binding.edtHttpPort)
+        LatinDigits.installPortFilter(binding.edtSocksPort)
+        LatinDigits.installPortFilter(binding.edtPacPort)
+
+        binding.edtHttpPort.setText(LatinDigits.formatInt(state.http.port))
         binding.switchHttpAuth.isChecked = state.http.authEnabled
         binding.edtHttpUser.setText(state.http.username)
         binding.edtHttpPass.setText(state.http.password)
         binding.groupHttpAuth.visibility = if (state.http.authEnabled) View.VISIBLE else View.GONE
 
-        binding.edtSocksPort.setText(state.socks.port.toString())
+        binding.edtSocksPort.setText(LatinDigits.formatInt(state.socks.port))
         binding.switchSocksAuth.isChecked = state.socks.authEnabled
         binding.edtSocksUser.setText(state.socks.username)
         binding.edtSocksPass.setText(state.socks.password)
         binding.groupSocksAuth.visibility = if (state.socks.authEnabled) View.VISIBLE else View.GONE
 
-        binding.edtPacPort.setText(state.pac.port.toString())
-        binding.switchWakeLock.isChecked = state.wakeLockEnabled
+        binding.edtPacPort.setText(LatinDigits.formatInt(state.pac.port))
+        binding.switchStartOnBoot.isChecked = state.startOnBoot
     }
 
     private fun wireControls() {
@@ -429,12 +918,9 @@ class ServerFragment : Fragment() {
             ProxyStateStore.updateServer(ServerKind.SOCKS) { it.copy(authEnabled = checked) }
         }
 
-        binding.switchWakeLock.setOnCheckedChangeListener { _, checked ->
-            prefs.wakeLockEnabled = checked
-            ProxyStateStore.setWakeLockEnabled(checked)
-            if (ProxyStateStore.state.value.anyRunning) {
-                ProxyForegroundService.sync(requireContext())
-            }
+        binding.switchStartOnBoot.setOnCheckedChangeListener { _, checked ->
+            prefs.startOnBoot = checked
+            ProxyStateStore.setStartOnBoot(checked)
         }
 
         binding.switchHttp.setOnCheckedChangeListener { _, checked ->
@@ -453,10 +939,46 @@ class ServerFragment : Fragment() {
         binding.btnRefreshIps.setOnClickListener {
             val addrs = NetworkMonitor.discoverIpv4Addresses()
             ProxyStateStore.setAddresses(addrs)
-            ProxyStateStore.logger.info("NET", "Refreshed \${addrs.size} IPv4 interface(s)")
+            ProxyStateStore.logger.info("NET", "Refreshed \${LatinDigits.formatInt(addrs.size)} IPv4 interface(s)")
+        }
+
+        binding.btnOpenChecklist.setOnClickListener {
+            startActivity(Intent(requireContext(), SetupChecklistActivity::class.java))
         }
 
         binding.btnBatteryOpt.setOnClickListener { requestBatteryExemption() }
+
+        binding.btnOemGuide.setOnClickListener {
+            startActivity(Intent(requireContext(), OemSetupActivity::class.java))
+        }
+
+        binding.btnRestartSaved.setOnClickListener {
+            if (!ensureNotificationPermissionThenRun(ServerKind.HTTP)) return@setOnClickListener
+            ProxyForegroundService.sync(requireContext())
+        }
+
+        binding.toggleSetupMode.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val automatic = checkedId == R.id.btnModeAutomatic
+            binding.groupSetupAutomatic.visibility = if (automatic) View.VISIBLE else View.GONE
+            binding.groupSetupManual.visibility = if (automatic) View.GONE else View.VISIBLE
+        }
+
+        binding.btnCopySetupPage.setOnClickListener {
+            if (currentSetupPageUrl.isNotEmpty()) {
+                copyToClipboard("Setup Page URL", currentSetupPageUrl)
+            }
+        }
+
+        binding.btnQrSetupPage.setOnClickListener {
+            if (currentSetupPageUrl.isNotEmpty()) {
+                showQrDialog(
+                    title = "Setup Page QR",
+                    url = currentSetupPageUrl,
+                    hint = "Scan on another device to open both Automatic and Manual setup options."
+                )
+            }
+        }
 
         binding.btnCopyLog.setOnClickListener {
             copyToClipboard("Session Log", ProxyStateStore.logger.asPlainText())
@@ -478,14 +1000,30 @@ class ServerFragment : Fragment() {
             return
         }
 
-        val httpPort = binding.edtHttpPort.text?.toString()?.toIntOrNull()
-        val socksPort = binding.edtSocksPort.text?.toString()?.toIntOrNull()
-        val pacPort = binding.edtPacPort.text?.toString()?.toIntOrNull()
+        if (!ensureNotificationPermissionThenRun(kind)) return
+        completeStart(kind)
+    }
 
+    private fun ensureNotificationPermissionThenRun(kind: ServerKind): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                requireContext(),
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                pendingStartKind = kind
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun completeStart(kind: ServerKind) {
         val selectedPort = when (kind) {
-            ServerKind.HTTP -> httpPort
-            ServerKind.SOCKS -> socksPort
-            ServerKind.PAC -> pacPort
+            ServerKind.HTTP -> LatinDigits.toLatinDigits(binding.edtHttpPort.text?.toString().orEmpty()).toIntOrNull()
+            ServerKind.SOCKS -> LatinDigits.toLatinDigits(binding.edtSocksPort.text?.toString().orEmpty()).toIntOrNull()
+            ServerKind.PAC -> LatinDigits.toLatinDigits(binding.edtPacPort.text?.toString().orEmpty()).toIntOrNull()
         }
 
         if (selectedPort == null || selectedPort !in 1..65535) {
@@ -497,9 +1035,9 @@ class ServerFragment : Fragment() {
 
         val state = ProxyStateStore.state.value
         val otherPorts = buildList {
-            if (kind != ServerKind.HTTP && state.http.enabled) add(state.http.port)
-            if (kind != ServerKind.SOCKS && state.socks.enabled) add(state.socks.port)
-            if (kind != ServerKind.PAC && state.pac.enabled) add(state.pac.port)
+            if (kind != ServerKind.HTTP && state.http.status == ServerStatus.RUNNING) add(state.http.port)
+            if (kind != ServerKind.SOCKS && state.socks.status == ServerStatus.RUNNING) add(state.socks.port)
+            if (kind != ServerKind.PAC && state.pac.status == ServerStatus.RUNNING) add(state.pac.port)
         }
         if (selectedPort in otherPorts) {
             setPortError(kind, "Port already in use by another server")
@@ -522,9 +1060,6 @@ class ServerFragment : Fragment() {
                 prefs.httpUsername = user
                 prefs.httpPassword = pass
                 prefs.httpEnabled = true
-                ProxyStateStore.updateServer(kind) {
-                    it.copy(enabled = true, port = selectedPort, authEnabled = auth, username = user, password = pass)
-                }
             }
             ServerKind.SOCKS -> {
                 val auth = binding.switchSocksAuth.isChecked
@@ -540,16 +1075,10 @@ class ServerFragment : Fragment() {
                 prefs.socksUsername = user
                 prefs.socksPassword = pass
                 prefs.socksEnabled = true
-                ProxyStateStore.updateServer(kind) {
-                    it.copy(enabled = true, port = selectedPort, authEnabled = auth, username = user, password = pass)
-                }
             }
             ServerKind.PAC -> {
                 prefs.pacPort = selectedPort
                 prefs.pacEnabled = true
-                ProxyStateStore.updateServer(kind) {
-                    it.copy(enabled = true, port = selectedPort)
-                }
             }
         }
 
@@ -579,32 +1108,71 @@ class ServerFragment : Fragment() {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
                     ProxyStateStore.state.collect { state ->
+                        // Honest UI: switches reflect REAL running listener status, not stale prefs
                         suppressToggleCallbacks = true
-                        binding.switchHttp.isChecked = state.http.enabled
-                        binding.switchSocks.isChecked = state.socks.enabled
-                        binding.switchPac.isChecked = state.pac.enabled
+                        binding.switchHttp.isChecked = state.http.status == ServerStatus.RUNNING
+                        binding.switchSocks.isChecked = state.socks.status == ServerStatus.RUNNING
+                        binding.switchPac.isChecked = state.pac.status == ServerStatus.RUNNING
+                        binding.switchStartOnBoot.isChecked = state.startOnBoot
                         suppressToggleCallbacks = false
 
-                        bindStatus(binding.txtHttpStatus, state.http.status, "0.0.0.0:\${state.http.port}", state.http.error)
-                        bindStatus(binding.txtSocksStatus, state.socks.status, "0.0.0.0:\${state.socks.port}", state.socks.error)
-                        bindStatus(binding.txtPacStatus, state.pac.status, "0.0.0.0:\${state.pac.port}/proxy.pac", state.pac.error)
+                        val httpPortStr = LatinDigits.formatInt(state.http.port)
+                        val socksPortStr = LatinDigits.formatInt(state.socks.port)
+                        val pacPortStr = LatinDigits.formatInt(state.pac.port)
 
-                        val primaryIp = state.addresses.firstOrNull()?.ipAddress ?: "127.0.0.1"
-                        binding.txtProxyDetails.text = buildString {
-                            append("HTTP Proxy: $primaryIp:\${state.http.port} · Auth: \${if (state.http.authEnabled) "ON (\${state.http.username})" else "OFF"}\\n")
-                            append("SOCKS Proxy: $primaryIp:\${state.socks.port} · Auth: \${if (state.socks.authEnabled) "ON (\${state.socks.username})" else "OFF"}\\n")
-                            append("PAC File: http://$primaryIp:\${state.pac.port}/proxy.pac")
+                        bindStatus(binding.txtHttpStatus, state.http.status, "0.0.0.0:$httpPortStr", state.http.error)
+                        bindStatus(binding.txtSocksStatus, state.socks.status, "0.0.0.0:$socksPortStr", state.socks.error)
+                        bindStatus(binding.txtPacStatus, state.pac.status, "0.0.0.0:$pacPortStr/proxy.pac", state.pac.error)
+
+                        if (!state.systemNotice.isNullOrBlank()) {
+                            binding.cardSystemNotice.visibility = View.VISIBLE
+                            binding.txtSystemNotice.text = state.systemNotice
+                            binding.btnRestartSaved.visibility =
+                                if (state.needsRestart) View.VISIBLE else View.GONE
+                        } else {
+                            binding.cardSystemNotice.visibility = View.GONE
                         }
+
+                        binding.txtWakeLockStatus.text = if (state.wakeLockHeld) {
+                            "PARTIAL_WAKE_LOCK: Held (prevents Doze from suspending sockets)"
+                        } else {
+                            "PARTIAL_WAKE_LOCK: Released (acquired automatically while any server runs)"
+                        }
+
+                        refreshBatteryOptCard()
+
+                        val primaryIp = LatinDigits.formatIp(state.addresses.firstOrNull()?.ipAddress ?: "127.0.0.1")
+                        binding.txtProxyDetails.text = buildString {
+                            append("HTTP Proxy: $primaryIp:$httpPortStr · Auth: \${if (state.http.authEnabled) "ON (\${state.http.username})" else "OFF"}\\n")
+                            append("SOCKS Proxy: $primaryIp:$socksPortStr · Auth: \${if (state.socks.authEnabled) "ON (\${state.socks.username})" else "OFF"}\\n")
+                            append("PAC File: http://$primaryIp:$pacPortStr/proxy.pac")
+                        }
+
+                        currentSetupPageUrl = "http://$primaryIp:$pacPortStr/setup"
+                        binding.txtSetupPageUrl.text = currentSetupPageUrl
 
                         ipAdapter.submitList(
                             state.addresses.map {
-                                CopyRow(it.ipAddress, "\${it.interfaceName} · \${it.label}", it.ipAddress)
+                                val ip = LatinDigits.formatIp(it.ipAddress)
+                                CopyRow(ip, "\${it.interfaceName} · \${it.label}", ip)
                             }
                         )
                         pacAdapter.submitList(
                             state.addresses.map {
-                                val url = "http://\${it.ipAddress}:\${state.pac.port}/proxy.pac"
-                                CopyRow(url, "\${it.interfaceName} · routes to HTTP :\${state.http.port}", url)
+                                val ip = LatinDigits.formatIp(it.ipAddress)
+                                val url = "http://$ip:$pacPortStr/proxy.pac"
+                                PacUrlRow(url, "\${it.interfaceName} · routes to HTTP :$httpPortStr")
+                            }
+                        )
+                        manualAdapter.submitList(
+                            state.addresses.map {
+                                val ip = LatinDigits.formatIp(it.ipAddress)
+                                val endpoint = "$ip:$httpPortStr"
+                                CopyRow(
+                                    primary = endpoint,
+                                    secondary = "\${it.interfaceName} · IP $ip · HTTP $httpPortStr · SOCKS $socksPortStr",
+                                    copyValue = endpoint
+                                )
                             }
                         )
                     }
@@ -616,7 +1184,7 @@ class ServerFragment : Fragment() {
                         binding.txtTrafficRecv.text =
                             "Recv   cur \${formatRate(snap.currentReceivedPerSec)} · max \${formatRate(snap.maxReceivedPerSec)} · total \${formatBytes(snap.totalReceived)}"
                         binding.txtConnections.text =
-                            "Active: \${snap.activeConnections} · Recent: \${snap.recentConnections}"
+                            "Active: \${LatinDigits.formatInt(snap.activeConnections)} · Recent: \${LatinDigits.formatInt(snap.recentConnections)}"
                         binding.sparklineView.setSamples(snap.history)
                     }
                 }
@@ -632,8 +1200,11 @@ class ServerFragment : Fragment() {
     private fun bindStatus(view: android.widget.TextView, status: ServerStatus, endpoint: String, error: String?) {
         val (text, colorRes) = when (status) {
             ServerStatus.RUNNING -> "Running · $endpoint" to R.color.status_running
-            ServerStatus.ERROR -> "Error · \${error ?: "Bind failed"}" to R.color.status_error
-            ServerStatus.STOPPED -> "Stopped · $endpoint" to R.color.status_stopped
+            ServerStatus.ERROR -> "Error · \${error ?: "Socket bind exception"}" to R.color.status_error
+            ServerStatus.STOPPED -> {
+                val reason = if (!error.isNullOrBlank()) " ($error)" else ""
+                "Stopped$reason · $endpoint" to if (reason.isNotEmpty()) R.color.status_warn else R.color.status_stopped
+            }
         }
         view.text = text
         view.setTextColor(ContextCompat.getColor(requireContext(), colorRes))
@@ -642,16 +1213,27 @@ class ServerFragment : Fragment() {
     @SuppressLint("BatteryLife")
     private fun requestBatteryExemption() {
         val ctx = requireContext()
-        val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
-        if (pm.isIgnoringBatteryOptimizations(ctx.packageName)) {
-            toast("Battery optimization is already disabled")
-            return
-        }
         val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
             data = Uri.parse("package:\${ctx.packageName}")
         }
         runCatching { startActivity(intent) }
             .onFailure { toast("Open App Settings > Battery > Unrestricted") }
+    }
+
+    private fun showQrDialog(title: String, url: String, hint: String) {
+        val dialogBinding = DialogQrCodeBinding.inflate(layoutInflater)
+        dialogBinding.imgQrCode.setImageBitmap(QrCodeGenerator.generate(url, 512))
+        dialogBinding.txtQrUrl.text = url
+        dialogBinding.txtQrHint.text = hint
+
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(title)
+            .setView(dialogBinding.root)
+            .setPositiveButton("Close", null)
+            .setNeutralButton(R.string.action_copy) { _, _ ->
+                copyToClipboard(title, url)
+            }
+            .show()
     }
 
     private fun copyToClipboard(label: String, text: String) {
@@ -664,16 +1246,9 @@ class ServerFragment : Fragment() {
         Toast.makeText(requireContext(), message, Toast.LENGTH_SHORT).show()
     }
 
-    private fun formatBytes(bytes: Long): String {
-        if (bytes < 1024) return "$bytes B"
-        val kb = bytes / 1024.0
-        if (kb < 1024) return String.format(Locale.US, "%.1f KB", kb)
-        val mb = kb / 1024.0
-        if (mb < 1024) return String.format(Locale.US, "%.2f MB", mb)
-        return String.format(Locale.US, "%.2f GB", mb / 1024.0)
-    }
+    private fun formatBytes(bytes: Long): String = LatinDigits.formatBytes(bytes)
 
-    private fun formatRate(bps: Long): String = "\${formatBytes(bps)}/s"
+    private fun formatRate(bps: Long): String = LatinDigits.formatRate(bps)
 
     override fun onDestroyView() {
         super.onDestroyView()
@@ -697,6 +1272,7 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import ${pkg}.R
+import ${pkg}.core.LatinDigits
 import ${pkg}.core.ProxyStateStore
 import ${pkg}.databinding.FragmentClientBinding
 import ${pkg}.model.UpstreamType
@@ -719,11 +1295,13 @@ class ClientFragment : Fragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
 
+        LatinDigits.installPortFilter(binding.edtUpstreamPort)
+
         binding.toggleUpstreamType.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
             val defaultPort = when (checkedId) {
-                R.id.btnTypeSocks5, R.id.btnTypeSocks4 -> "${config.socksPort}"
-                else -> "${config.httpPort}"
+                R.id.btnTypeSocks5, R.id.btnTypeSocks4 -> LatinDigits.formatInt(${config.socksPort})
+                else -> LatinDigits.formatInt(${config.httpPort})
             }
             binding.edtUpstreamPort.setText(defaultPort)
         }
@@ -737,8 +1315,8 @@ class ClientFragment : Fragment() {
             R.id.btnTypeSocks4 -> UpstreamType.SOCKS4
             else -> UpstreamType.HTTP
         }
-        val host = binding.edtUpstreamHost.text?.toString()?.trim().orEmpty()
-        val port = binding.edtUpstreamPort.text?.toString()?.toIntOrNull()
+        val host = LatinDigits.toLatinDigits(binding.edtUpstreamHost.text?.toString()?.trim().orEmpty())
+        val port = LatinDigits.toLatinDigits(binding.edtUpstreamPort.text?.toString().orEmpty()).toIntOrNull()
         val user = binding.edtUpstreamUser.text?.toString()?.trim().orEmpty()
         val pass = binding.edtUpstreamPass.text?.toString().orEmpty()
         val url = binding.edtTargetUrl.text?.toString()?.trim().orEmpty()
@@ -762,15 +1340,17 @@ class ClientFragment : Fragment() {
             binding.btnRunTest.isEnabled = true
             binding.progressTest.visibility = View.GONE
 
+            val latencyStr = LatinDigits.formatLong(result.latencyMs)
+            val portStr = LatinDigits.formatInt(port)
             val titleColor = if (result.success) R.color.status_running else R.color.status_error
             binding.txtTestResultTitle.setTextColor(ContextCompat.getColor(requireContext(), titleColor))
             binding.txtTestResultTitle.text = if (result.success) {
-                "Success · \${result.latencyMs} ms"
+                "Success · $latencyStr ms"
             } else {
-                "Failed · \${result.latencyMs} ms"
+                "Failed · $latencyStr ms"
             }
             binding.txtTestResultBody.text = buildString {
-                append(result.statusLine)
+                append(LatinDigits.toLatinDigits(result.statusLine))
                 if (!result.error.isNullOrBlank()) {
                     append("\\nError: \${result.error}")
                 }
@@ -781,7 +1361,7 @@ class ClientFragment : Fragment() {
 
             ProxyStateStore.logger.info(
                 "CLIENT",
-                "$type test $host:$port -> \${result.statusLine} (\${result.latencyMs} ms)"
+                "$type test $host:$portStr -> \${result.statusLine} ($latencyStr ms)"
             )
         }
     }
@@ -800,11 +1380,13 @@ class ClientFragment : Fragment() {
       description: 'JUnit tests for HTTP CONNECT target parsing, origin path rewriting, and Basic auth verification.',
       content: `package ${pkg}
 
+import ${pkg}.model.BindErrorFormatter
 import ${pkg}.proxy.HttpProxyServer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.BindException
 import java.net.URI
 import java.util.Base64
 
@@ -826,6 +1408,14 @@ class HttpProxyParserTest {
         val token = Base64.getEncoder().encodeToString("alice:secret123".toByteArray(Charsets.UTF_8))
         assertTrue(HttpProxyServer.isAuthorized("Basic $token", "alice", "secret123"))
         assertFalse(HttpProxyServer.isAuthorized("Basic $token", "alice", "wrong"))
+    }
+
+    @Test
+    fun formatsRealBindErrorsAndDetectsPermissionBlocks() {
+        val bindErr = BindErrorFormatter.format(8080, BindException("Address already in use"))
+        assertTrue(bindErr.contains("BindException"))
+        assertTrue(bindErr.contains("Address already in use"))
+        assertTrue(BindErrorFormatter.isLocalNetworkPermissionBlock(SecurityException("Permission denied")))
     }
 }
 `,
@@ -849,6 +1439,46 @@ class PacGeneratorTest {
         assertTrue(pac.contains("PROXY 192.168.43.1:${config.httpPort}; DIRECT"))
         assertTrue(pac.contains("return \\"DIRECT\\";"))
     }
+
+    @Test
+    fun setupHtmlIncludesAutomaticAndManualOptions() {
+        val html = PacHttpServer.buildSetupHtml("192.168.43.1", ${config.httpPort}, ${config.socksPort}, ${config.pacPort})
+        assertTrue(html.contains("http://192.168.43.1:${config.pacPort}/proxy.pac"))
+        assertTrue(html.contains("Settings, Network &amp; Internet, Proxy, Use setup script."))
+        assertTrue(html.contains("192.168.43.1:${config.httpPort}"))
+        assertTrue(html.contains("${config.socksPort}"))
+    }
+}
+`,
+    },
+    {
+      path: `${testBase}/LatinDigitsTest.kt`,
+      language: 'kotlin',
+      category: 'tests',
+      description: 'JUnit test verifying Western (Latin) 0-9 digits are preserved even under Arabic (ar_EG) device locale.',
+      content: `package ${pkg}
+
+import ${pkg}.core.LatinDigits
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.Locale
+
+class LatinDigitsTest {
+    @Test
+    fun formatsNumbersWithWesternDigitsUnderArabicLocale() {
+        val previous = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale("ar", "EG"))
+            assertEquals("8080", LatinDigits.formatInt(8080))
+            assertEquals("1024", LatinDigits.formatLong(1024L))
+            assertEquals("1.5 KB", LatinDigits.formatBytes(1536L))
+            assertEquals("192.168.43.1", LatinDigits.formatIp("\\u0661\\u0669\\u0662.\\u0661\\u0666\\u0668.\\u0664\\u0663.\\u0661"))
+            assertTrue(LatinDigits.formatRate(2048L).all { it.code < 128 })
+        } finally {
+            Locale.setDefault(previous)
+        }
+    }
 }
 `,
     },
@@ -856,46 +1486,42 @@ class PacGeneratorTest {
       path: 'README.md',
       language: 'markdown',
       category: 'docs',
-      description: 'Setup, build, Android 15 foreground service rationale, and VPN/hotspot acceptance guide.',
+      description: 'Setup, build, full 13-point Android 15 background survivability checklist, and VPN/hotspot acceptance guide.',
       content: `# ${safeAppName} (Android Proxy Server)
 
-Native Kotlin + XML Material Components Android application (\`minSdk ${config.minSdk}\`, \`targetSdk ${config.targetSdk}\`) that runs three independent local proxy servers bound to \`0.0.0.0\`:
+Native Kotlin + XML Material Components Android application (\`minSdk ${config.minSdk}\`, \`targetSdk ${config.targetSdk}\`) running three independent local proxy servers bound to \`0.0.0.0\`:
 
 - **HTTP / HTTPS Proxy** (default \`${config.httpPort}\`): plain HTTP forwarding, \`CONNECT\` tunneling, optional Basic \`Proxy-Authorization\`.
 - **SOCKS5 / SOCKS4 Proxy** (default \`${config.socksPort}\`): full SOCKS5 handshake (no-auth & RFC 1929 username/password), IPv4 and domain names, plus SOCKS4/4a fallback when auth is disabled.
-- **PAC Server** (default \`${config.pacPort}\`): serves \`http://<IP>:${config.pacPort}/proxy.pac\` pointing clients at the active HTTP proxy port.
+- **PAC Server** (default \`${config.pacPort}\`): serves \`http://<IP>:${config.pacPort}/proxy.pac\` pointing clients at the active HTTP proxy port, plus a browser setup page at \`http://<IP>:${config.pacPort}/setup\` repeating Automatic (PAC) and Manual (IP & port) instructions.
 
-Because outbound sockets are opened directly by this app process, Android automatically routes client traffic through the phone's active VPN — **no root required**.
+## Client Setup Modes
+
+- **Automatic**: PAC URL for each interface with Copy and QR code buttons, the Windows path (\`Settings, Network & Internet, Proxy, Use setup script.\`), and the \`/setup\` page link.
+- **Manual**: Plain IP and port for HTTP and SOCKS on each active interface.
+
+## Background Survivability on Modern Android
+
+1. **Foreground service type \`specialUse\`** (no \`dataSync\`, avoiding Android 15's 6h/day limit) with \`android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE\` set to \`local network proxy server\`.
+2. **Permissions**: \`FOREGROUND_SERVICE\`, \`FOREGROUND_SERVICE_SPECIAL_USE\`, \`POST_NOTIFICATIONS\`, \`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS\`, \`RECEIVE_BOOT_COMPLETED\`, \`WAKE_LOCK\`, \`INTERNET\`, \`ACCESS_NETWORK_STATE\`, \`ACCESS_WIFI_STATE\`.
+3. **Runtime notification gate**: \`ServerFragment\` requests \`POST_NOTIFICATIONS\` on Android 13+ **before** starting the foreground service.
+4. **Immediate \`startForeground\`**: Called at the top of \`onStartCommand\` (within 5 seconds) with an ongoing notification displaying the active IP, port(s), and a **Stop** action.
+5. **Automatic \`PARTIAL_WAKE_LOCK\`**: Held automatically while any server is running and released on stop, \`onTaskRemoved\`, and \`onDestroy\`.
+6. **Battery optimisation card**: Checks \`PowerManager.isIgnoringBatteryOptimizations\`; shows a prompt card launching \`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS\` only while not exempt.
+7. **OEM killer first-run screen (\`OemSetupActivity\`)**: Ordered for **Xiaomi / Redmi / POCO HyperOS**, **Samsung**, **Huawei**, **Oppo**, and **Vivo**. The button to open OEM settings only appears when the intent resolves.
+8. **\`START_STICKY\` recovery**: Restores saved server preferences and restarts enabled listeners when Android recreates the process (\`intent == null\`).
+9. **\`BootCompletedReceiver\`**: Restarts saved servers on \`BOOT_COMPLETED\` when the user enables **Restart servers on device boot**.
+10. **\`ConnectivityManager.NetworkCallback\`**: Refreshes IPv4 addresses and debounces a listener rebind whenever the active network or hotspot changes.
+11. **Isolated server scopes**: Each server runs its accept loop on its own \`CoroutineScope(SupervisorJob() + Dispatchers.IO)\` and tracks every open socket so \`stop()\` closes them all immediately.
+12. **Full cleanup**: \`onTaskRemoved\` and \`onDestroy\` close all sockets, release the wake lock, and cancel the foreground notification.
+13. **Honest UI state**: Switches reflect actual bound \`ServerSocket\` status. If Android kills or restarts the service, a notice banner explains what happened and offers a one-tap restart.
 
 ## Build Instructions
 
 1. Extract this ZIP and open the folder in **Android Studio Ladybug (2024.2+)** or newer.
 2. Let Gradle sync (AGP \`8.7.3\`, Gradle \`8.9\`, Kotlin \`2.0.21\`, JDK \`17\`).
 3. Run \`./gradlew testDebugUnitTest\` to execute the unit tests.
-4. Deploy to an Android 8.0+ (API ${config.minSdk}+) device and grant **Notifications** permission on Android 13+.
-
-## Android 15 Foreground Service (\`specialUse\`)
-
-Android 15 (\`targetSdk 35\`) imposes a 6-hour/24h runtime timeout on \`dataSync\` foreground services. Because a user-initiated local hotspot proxy must run continuously, \`ProxyForegroundService\` declares:
-
-- \`android:foregroundServiceType="specialUse"\`
-- \`FOREGROUND_SERVICE_SPECIAL_USE\` permission
-- \`android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE\` manifest explanation
-- Optional \`PowerManager.PARTIAL_WAKE_LOCK\` toggle and a button to request battery-optimization exemption so servers survive screen-off for over an hour.
-
-## Hotspot & VPN Acceptance Test
-
-1. Connect your Android phone to a VPN app.
-2. Enable the phone's **Wi-Fi Hotspot**.
-3. Open **${safeAppName}**, keep the WakeLock switch enabled, tap **Disable battery optimization**, and turn on **HTTP / HTTPS Proxy** (port \`${config.httpPort}\`).
-4. Check the **IP Addresses** list for the hotspot interface (typically \`ap0\` / \`swlan0\`, e.g., \`192.168.43.1\`).
-5. On another device connected to the hotspot, set its manual HTTP proxy to \`<phone-ip>:${config.httpPort}\` (or use the auto-config PAC URL \`http://<phone-ip>:${config.pacPort}/proxy.pac\`).
-6. Open a browser on the second device and confirm its public IP matches the phone's VPN exit IP.
-7. Lock the phone screen for 60+ minutes and verify the persistent notification remains active and requests still tunnel through.
-
-## Separate Credentials
-
-HTTP and SOCKS maintain independent **Require authentication** switches, usernames, and passwords stored locally in \`SharedPreferences\` (excluded from cloud backup via \`data_extraction_rules.xml\`).
+4. Install on an Android 8.0+ (API ${config.minSdk}+) device.
 `,
     },
   ];

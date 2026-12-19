@@ -111,6 +111,7 @@ viewpager2 = "1.1.0"
 recyclerview = "1.3.2"
 lifecycle = "2.8.7"
 coroutines = "1.9.0"
+zxingCore = "3.5.3"
 junit = "4.13.2"
 androidxJunit = "1.2.1"
 espressoCore = "3.6.1"
@@ -124,6 +125,7 @@ androidx-viewpager2 = { group = "androidx.viewpager2", name = "viewpager2", vers
 androidx-recyclerview = { group = "androidx.recyclerview", name = "recyclerview", version.ref = "recyclerview" }
 androidx-lifecycle-runtime-ktx = { group = "androidx.lifecycle", name = "lifecycle-runtime-ktx", version.ref = "lifecycle" }
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
+zxing-core = { group = "com.google.zxing", name = "core", version.ref = "zxingCore" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "androidxJunit" }
 androidx-espresso-core = { group = "androidx.test.espresso", name = "espresso-core", version.ref = "espressoCore" }
@@ -211,6 +213,7 @@ dependencies {
     implementation(libs.androidx.recyclerview)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.zxing.core)
 
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
@@ -232,7 +235,7 @@ dependencies {
       path: 'app/src/main/AndroidManifest.xml',
       language: 'xml',
       category: 'manifest',
-      description: 'Manifest declaring network, wake lock, notification, and Android 15 specialUse foreground service permissions.',
+      description: 'Manifest declaring all required background survivability permissions, specialUse foreground service, OEM setup activity, and BOOT_COMPLETED receiver.',
       content: `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
@@ -242,14 +245,23 @@ dependencies {
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 
-    <!-- Foreground service (Android 14/15 specialUse avoids dataSync 6h timeout) -->
+    <!-- Local network permissions (Android 14+ / future enforcement) -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <uses-permission android:name="android.permission.USE_LOOPBACK_INTERFACE" />
+    <uses-permission
+        android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="33" />
+
+    <!-- Foreground service (Android 14/15 specialUse avoids dataSync 6h/day limit) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
-    <!-- Screen-off reliability & persistent notification -->
-    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Background survivability, wake lock, notifications, battery exemption & boot -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <application
         android:name=".ProxyRelayApp"
@@ -274,16 +286,37 @@ dependencies {
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ui.SetupChecklistActivity"
+            android:exported="false"
+            android:label="@string/checklist_title"
+            android:parentActivityName=".ui.MainActivity" />
+
+        <activity
+            android:name=".ui.OemSetupActivity"
+            android:exported="false"
+            android:label="@string/oem_setup_title"
+            android:parentActivityName=".ui.MainActivity" />
+
         <service
             android:name=".service.ProxyForegroundService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="specialUse"
-            android:stopWithTask="false">
+            android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="User-initiated local HTTP, SOCKS5/4, and PAC proxy server forwarding LAN/hotspot client sockets through the device active VPN." />
+                android:value="local network proxy server" />
         </service>
+
+        <receiver
+            android:name=".receiver.BootCompletedReceiver"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.RECEIVE_BOOT_COMPLETED">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
 
     </application>
 
@@ -322,6 +355,12 @@ dependencies {
     <color name="surface_card">#FFFFFF</color>
     <color name="surface_muted">#F1F5F9</color>
     <color name="surface_stroke">#E2E8F0</color>
+    <color name="surface_warn_bg">#FFFBEB</color>
+    <color name="surface_warn_stroke">#FDE68A</color>
+    <color name="surface_ok_bg">#F0FDF4</color>
+    <color name="surface_ok_stroke">#BBF7D0</color>
+    <color name="surface_err_bg">#FEF2F2</color>
+    <color name="surface_err_stroke">#FECACA</color>
 
     <color name="text_primary">#0F172A</color>
     <color name="text_secondary">#475569</color>
@@ -353,6 +392,12 @@ dependencies {
     <color name="surface_card">#111827</color>
     <color name="surface_muted">#1E293B</color>
     <color name="surface_stroke">#273449</color>
+    <color name="surface_warn_bg">#29200A</color>
+    <color name="surface_warn_stroke">#713F12</color>
+    <color name="surface_ok_bg">#052E16</color>
+    <color name="surface_ok_stroke">#166534</color>
+    <color name="surface_err_bg">#450A0A</color>
+    <color name="surface_err_stroke">#991B1B</color>
 
     <color name="text_primary">#F8FAFC</color>
     <color name="text_secondary">#CBD5E1</color>
@@ -426,7 +471,7 @@ dependencies {
       path: 'app/src/main/res/values/strings.xml',
       language: 'xml',
       category: 'resources',
-      description: 'All user-facing strings, tab titles, and notification labels.',
+      description: 'All user-facing strings, tab titles, OEM setup text, and notification labels.',
       content: `<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">${safeXmlAppName}</string>
@@ -434,33 +479,59 @@ dependencies {
     <string name="tab_client">Client</string>
 
     <string name="http_proxy_title">HTTP / HTTPS Proxy</string>
-    <string name="http_proxy_subtitle">Plain HTTP &amp; CONNECT tunnel · 0.0.0.0</string>
     <string name="socks_proxy_title">SOCKS5 / SOCKS4 Proxy</string>
-    <string name="socks_proxy_subtitle">IPv4 &amp; domain names · RFC 1929 auth</string>
     <string name="pac_server_title">PAC Auto-Config Server</string>
-    <string name="pac_server_subtitle">Serves /proxy.pac pointing to HTTP proxy</string>
 
     <string name="label_port">Port</string>
     <string name="label_username">Username</string>
     <string name="label_password">Password</string>
     <string name="label_require_auth">Require authentication</string>
-    <string name="label_wake_lock">Keep CPU awake while screen is off (WakeLock)</string>
-    <string name="action_battery_opt">Disable battery optimization</string>
+    <string name="label_start_on_boot">Restart servers on device boot</string>
+
+    <string name="battery_card_title">Battery optimisation is active</string>
+    <string name="battery_card_body">Android Doze can suspend sockets when the screen turns off. Exempt ${safeXmlAppName} so proxy connections stay alive.</string>
+    <string name="action_battery_opt">Disable battery optimisation</string>
+    <string name="action_oem_guide">Background &amp; Autostart guide</string>
     <string name="action_refresh">Refresh</string>
     <string name="action_copy">Copy</string>
     <string name="action_clear">Clear</string>
     <string name="action_stop_all">Stop</string>
     <string name="action_run_test">Test Upstream Proxy</string>
+    <string name="action_restart_servers">Restart saved servers</string>
+
+    <string name="oem_setup_title">Keep Proxy Alive in Background</string>
+    <string name="oem_open_settings">Open device background settings</string>
+    <string name="oem_continue">Continue to app</string>
+
+    <string name="checklist_title">Setup Checklist</string>
+    <string name="checklist_open_btn">Setup checklist</string>
+    <string name="checklist_status_ready">Ready</string>
+    <string name="checklist_status_blocked">Blocked</string>
+    <string name="checklist_battery_title">1. Battery (Unrestricted)</string>
+    <string name="checklist_battery_btn">Open battery settings</string>
+    <string name="checklist_notif_title">2. Notifications</string>
+    <string name="checklist_notif_btn_request">Allow notifications</string>
+    <string name="checklist_notif_btn_settings">Open notification settings</string>
+    <string name="checklist_localnet_title">3. Local network permissions</string>
+    <string name="checklist_localnet_btn">Grant local network permissions</string>
+    <string name="checklist_vpn_title">4. VPN LAN / local network access</string>
+    <string name="checklist_vpn_confirm">I allowed local network / LAN traffic in my VPN app</string>
+    <string name="checklist_vpn_btn">Open VPN settings</string>
 
     <string name="section_proxy_details">Proxy Details</string>
     <string name="section_ip_addresses">IP Addresses</string>
+    <string name="section_client_setup">Client Setup</string>
+    <string name="setup_mode_automatic">Automatic</string>
+    <string name="setup_mode_manual">Manual</string>
+    <string name="setup_windows_hint">On Windows: Settings, Network &amp; Internet, Proxy, Use setup script.</string>
+    <string name="action_qr">QR</string>
     <string name="section_pac_urls">PAC URLs</string>
     <string name="section_traffic">Live Traffic</string>
     <string name="section_connections">Connections</string>
     <string name="section_session_log">Session Log</string>
 
     <string name="notification_channel_name">Proxy Server Status</string>
-    <string name="notification_channel_desc">Shows active local proxy ports and a quick stop action.</string>
+    <string name="notification_channel_desc">Shows active local proxy IP, ports, and a quick stop action.</string>
     <string name="notification_title">${safeXmlAppName} is running</string>
     <string name="status_stopped">Stopped</string>
     <string name="status_running">Running</string>
@@ -559,10 +630,515 @@ dependencies {
 `,
     },
     {
+      path: 'app/src/main/res/layout/activity_oem_setup.xml',
+      language: 'xml',
+      category: 'layout',
+      description: 'First-run screen guiding users through Autostart and No Restrictions battery settings for Xiaomi HyperOS, Samsung, Huawei, Oppo, and Vivo.',
+      content: `<?xml version="1.0" encoding="utf-8"?>
+<androidx.core.widget.NestedScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/surface_bg"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="20dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/oem_setup_title"
+            android:textColor="@color/text_primary"
+            android:textSize="22sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/txtDetectedOem"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:textColor="@color/text_secondary"
+            android:textSize="13sp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnOpenOemSettings"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="@string/oem_open_settings"
+            android:visibility="gone" />
+
+        <!-- 1. Xiaomi / Redmi / POCO HyperOS (first) -->
+        <com.google.android.material.card.MaterialCardView
+            style="@style/Widget.ProxyRelay.Card"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="1. Xiaomi / Redmi / POCO (HyperOS &amp; MIUI)"
+                    android:textColor="@color/text_primary"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:lineSpacingExtra="4dp"
+                    android:text="• Open Settings → Apps → Background autostart → turn ON for this app.\n• Open Settings → Apps → Manage apps → this app → Battery saver → select No restrictions.\n• Lock the app in Recents so HyperOS does not swipe-kill the foreground service."
+                    android:textColor="@color/text_secondary"
+                    android:textSize="13sp" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- 2. Samsung -->
+        <com.google.android.material.card.MaterialCardView
+            style="@style/Widget.ProxyRelay.Card"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="2. Samsung (One UI)"
+                    android:textColor="@color/text_primary"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:lineSpacingExtra="4dp"
+                    android:text="• Settings → Apps → this app → Battery → select Unrestricted.\n• Settings → Device care → Battery → Background usage limits → add this app to Never auto sleeping apps."
+                    android:textColor="@color/text_secondary"
+                    android:textSize="13sp" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- 3. Huawei -->
+        <com.google.android.material.card.MaterialCardView
+            style="@style/Widget.ProxyRelay.Card"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="3. Huawei (EMUI)"
+                    android:textColor="@color/text_primary"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:lineSpacingExtra="4dp"
+                    android:text="• Settings → Battery → App launch → disable Manage automatically for this app.\n• Enable Auto-launch, Secondary launch, and Run in background."
+                    android:textColor="@color/text_secondary"
+                    android:textSize="13sp" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- 4. Oppo -->
+        <com.google.android.material.card.MaterialCardView
+            style="@style/Widget.ProxyRelay.Card"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="4. Oppo (ColorOS)"
+                    android:textColor="@color/text_primary"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:lineSpacingExtra="4dp"
+                    android:text="• Settings → Apps → App management → this app → Battery usage.\n• Turn ON Allow background activity and Allow auto-launch."
+                    android:textColor="@color/text_secondary"
+                    android:textSize="13sp" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- 5. Vivo -->
+        <com.google.android.material.card.MaterialCardView
+            style="@style/Widget.ProxyRelay.Card"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="5. Vivo (Funtouch OS / OriginOS)"
+                    android:textColor="@color/text_primary"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:lineSpacingExtra="4dp"
+                    android:text="• Settings → Battery → Background power consumption management → select Unrestricted / High background power usage.\n• In iManager → App Manager → Autostart, enable this app."
+                    android:textColor="@color/text_secondary"
+                    android:textSize="13sp" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnContinue"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:layout_marginBottom="16dp"
+            android:text="@string/oem_continue" />
+
+    </LinearLayout>
+</androidx.core.widget.NestedScrollView>
+`,
+    },
+    {
+      path: 'app/src/main/res/layout/activity_setup_checklist.xml',
+      language: 'xml',
+      category: 'layout',
+      description: 'Live green/red 4-item Setup Checklist layout covering Battery/Autostart, Notifications, Android 14+ local network permissions, and VPN LAN access.',
+      content: `<?xml version="1.0" encoding="utf-8"?>
+<androidx.core.widget.NestedScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/surface_bg"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <com.google.android.material.appbar.MaterialToolbar
+            android:id="@+id/toolbarChecklist"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingHorizontal="0dp"
+            app:navigationIcon="?attr/homeAsUpIndicator"
+            app:title="@string/checklist_title"
+            app:titleTextColor="@color/text_primary" />
+
+        <TextView
+            android:id="@+id/txtChecklistSummary"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:layout_marginBottom="14dp"
+            android:text="Check all four items below so hotspot devices can stay connected."
+            android:textColor="@color/text_secondary"
+            android:textSize="13sp" />
+
+        <!-- 1. Battery -->
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/cardCheckBattery"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            app:cardCornerRadius="14dp"
+            app:cardElevation="0dp"
+            app:strokeWidth="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/checklist_battery_title"
+                        android:textColor="@color/text_primary"
+                        android:textSize="14sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/txtStatusBattery"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/txtDetailBattery"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:lineSpacingExtra="3dp"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnFixBattery"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:text="@string/checklist_battery_btn" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnBatteryAutostart"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="@string/oem_open_settings"
+                    android:visibility="gone" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- 2. Notifications -->
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/cardCheckNotifications"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            app:cardCornerRadius="14dp"
+            app:cardElevation="0dp"
+            app:strokeWidth="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/checklist_notif_title"
+                        android:textColor="@color/text_primary"
+                        android:textSize="14sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/txtStatusNotifications"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/txtDetailNotifications"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:lineSpacingExtra="3dp"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnFixNotifications"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:text="@string/checklist_notif_btn_request" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- 3. Local Network Permissions (Android 14+) -->
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/cardCheckLocalNet"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            app:cardCornerRadius="14dp"
+            app:cardElevation="0dp"
+            app:strokeWidth="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/checklist_localnet_title"
+                        android:textColor="@color/text_primary"
+                        android:textSize="14sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/txtStatusLocalNet"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/txtDetailLocalNet"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:lineSpacingExtra="3dp"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnFixLocalNet"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:text="@string/checklist_localnet_btn" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- 4. VPN LAN Access -->
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/cardCheckVpn"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="16dp"
+            app:cardCornerRadius="14dp"
+            app:cardElevation="0dp"
+            app:strokeWidth="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/checklist_vpn_title"
+                        android:textColor="@color/text_primary"
+                        android:textSize="14sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/txtStatusVpn"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/txtDetailVpn"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:lineSpacingExtra="3dp"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/switchVpnLanConfirmed"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="@string/checklist_vpn_confirm"
+                    android:textColor="@color/text_primary"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnOpenVpnSettings"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="@string/checklist_vpn_btn" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+    </LinearLayout>
+</androidx.core.widget.NestedScrollView>
+`,
+    },
+    {
       path: 'app/src/main/res/layout/fragment_server.xml',
       language: 'xml',
       category: 'layout',
-      description: 'Server tab layout with 3 server cards, separate auth fields, Proxy Details, IP list, PAC URLs, Traffic sparkline, Connections, and Session Log.',
+      description: 'Server tab layout with honest system-event banner, conditional battery optimisation card, 3 server cards, separate auth, start-on-boot toggle, IP list, PAC URLs, traffic sparkline, and log.',
       content: `<?xml version="1.0" encoding="utf-8"?>
 <androidx.core.widget.NestedScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
@@ -576,6 +1152,134 @@ dependencies {
         android:layout_height="wrap_content"
         android:orientation="vertical"
         android:padding="16dp">
+
+        <!-- Setup Checklist shortcut card -->
+        <com.google.android.material.card.MaterialCardView
+            style="@style/Widget.ProxyRelay.Card"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:padding="14dp">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/checklist_title"
+                        android:textColor="@color/text_primary"
+                        android:textSize="14sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/txtChecklistQuickStatus"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="Checking battery, notifications, LAN &amp; VPN..."
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnOpenChecklist"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/checklist_open_btn" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Honest system kill / restart / bind-error banner -->
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/cardSystemNotice"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            android:visibility="gone"
+            app:cardBackgroundColor="@color/surface_warn_bg"
+            app:cardCornerRadius="14dp"
+            app:cardElevation="0dp"
+            app:strokeColor="@color/surface_warn_stroke"
+            app:strokeWidth="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="14dp">
+
+                <TextView
+                    android:id="@+id/txtSystemNotice"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/status_warn"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnRestartSaved"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="@string/action_restart_servers" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Battery optimisation card (shown only when NOT exempt) -->
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/cardBatteryOpt"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            android:visibility="gone"
+            app:cardBackgroundColor="@color/surface_warn_bg"
+            app:cardCornerRadius="14dp"
+            app:cardElevation="0dp"
+            app:strokeColor="@color/surface_warn_stroke"
+            app:strokeWidth="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/battery_card_title"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="@string/battery_card_body"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnBatteryOpt"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:text="@string/action_battery_opt" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
 
         <!-- 1. HTTP / HTTPS Proxy Card -->
         <com.google.android.material.card.MaterialCardView
@@ -638,10 +1342,12 @@ dependencies {
                         android:id="@+id/edtHttpPort"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
+                        android:digits="0123456789"
                         android:fontFamily="monospace"
                         android:inputType="number"
                         android:maxLength="5"
-                        android:text="${config.httpPort}" />
+                        android:text="${config.httpPort}"
+                        android:textDirection="ltr" />
                 </com.google.android.material.textfield.TextInputLayout>
 
                 <com.google.android.material.materialswitch.MaterialSwitch
@@ -759,10 +1465,12 @@ dependencies {
                         android:id="@+id/edtSocksPort"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
+                        android:digits="0123456789"
                         android:fontFamily="monospace"
                         android:inputType="number"
                         android:maxLength="5"
-                        android:text="${config.socksPort}" />
+                        android:text="${config.socksPort}"
+                        android:textDirection="ltr" />
                 </com.google.android.material.textfield.TextInputLayout>
 
                 <com.google.android.material.materialswitch.MaterialSwitch
@@ -880,15 +1588,17 @@ dependencies {
                         android:id="@+id/edtPacPort"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
+                        android:digits="0123456789"
                         android:fontFamily="monospace"
                         android:inputType="number"
                         android:maxLength="5"
-                        android:text="${config.pacPort}" />
+                        android:text="${config.pacPort}"
+                        android:textDirection="ltr" />
                 </com.google.android.material.textfield.TextInputLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Power & Screen-Off Retention Card -->
+        <!-- Background Reliability Card -->
         <com.google.android.material.card.MaterialCardView
             style="@style/Widget.ProxyRelay.Card"
             android:layout_width="match_parent"
@@ -901,22 +1611,30 @@ dependencies {
                 android:orientation="vertical"
                 android:padding="16dp">
 
-                <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/switchWakeLock"
+                <TextView
+                    android:id="@+id/txtWakeLockStatus"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:checked="true"
-                    android:text="@string/label_wake_lock"
+                    android:text="PARTIAL_WAKE_LOCK: Released (acquired automatically while any server runs)"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/switchStartOnBoot"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="@string/label_start_on_boot"
                     android:textColor="@color/text_primary"
                     android:textSize="13sp" />
 
                 <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnBatteryOpt"
+                    android:id="@+id/btnOemGuide"
                     style="@style/Widget.Material3.Button.OutlinedButton"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="@string/action_battery_opt" />
+                    android:text="@string/action_oem_guide" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
@@ -949,6 +1667,7 @@ dependencies {
                     android:fontFamily="monospace"
                     android:lineSpacingExtra="4dp"
                     android:textColor="@color/text_secondary"
+                    android:textDirection="ltr"
                     android:textSize="12sp" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
@@ -997,7 +1716,7 @@ dependencies {
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- PAC URLs Block -->
+        <!-- Client Setup: Automatic (PAC + QR + /setup page) vs Manual (IP & Port) -->
         <com.google.android.material.card.MaterialCardView
             style="@style/Widget.ProxyRelay.Card"
             android:layout_width="match_parent"
@@ -1013,17 +1732,133 @@ dependencies {
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="@string/section_pac_urls"
+                    android:text="@string/section_client_setup"
                     android:textColor="@color/text_primary"
                     android:textSize="15sp"
                     android:textStyle="bold" />
 
-                <androidx.recyclerview.widget.RecyclerView
-                    android:id="@+id/rvPacUrls"
+                <com.google.android.material.button.MaterialButtonToggleGroup
+                    android:id="@+id/toggleSetupMode"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:nestedScrollingEnabled="false" />
+                    android:layout_marginTop="10dp"
+                    app:checkedButton="@id/btnModeAutomatic"
+                    app:selectionRequired="true"
+                    app:singleSelection="true">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnModeAutomatic"
+                        style="?attr/materialButtonOutlinedStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/setup_mode_automatic" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnModeManual"
+                        style="?attr/materialButtonOutlinedStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/setup_mode_manual" />
+                </com.google.android.material.button.MaterialButtonToggleGroup>
+
+                <!-- Automatic Mode: PAC URLs with Copy + QR + Windows instruction + /setup browser URL -->
+                <LinearLayout
+                    android:id="@+id/groupSetupAutomatic"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/setup_windows_hint"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp" />
+
+                    <androidx.recyclerview.widget.RecyclerView
+                        android:id="@+id/rvPacUrls"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:nestedScrollingEnabled="false" />
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:layout_marginVertical="8dp"
+                        android:background="@color/surface_stroke" />
+
+                    <TextView
+                        android:id="@+id/txtSetupPageHint"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Or open the browser setup page on another device:"
+                        android:textColor="@color/text_tertiary"
+                        android:textSize="11sp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/txtSetupPageUrl"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:fontFamily="monospace"
+                            android:textColor="@color/text_primary"
+                            android:textDirection="ltr"
+                            android:textSize="12sp" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnCopySetupPage"
+                            style="@style/Widget.Material3.Button.TextButton"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:minWidth="44dp"
+                            android:text="@string/action_copy"
+                            android:textSize="12sp" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnQrSetupPage"
+                            style="@style/Widget.Material3.Button.TextButton"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:minWidth="40dp"
+                            android:text="@string/action_qr"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+                </LinearLayout>
+
+                <!-- Manual Mode: Plain IP and Port -->
+                <LinearLayout
+                    android:id="@+id/groupSetupManual"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Type the IP and port into your other device's manual proxy settings."
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp" />
+
+                    <androidx.recyclerview.widget.RecyclerView
+                        android:id="@+id/rvManualSetup"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:nestedScrollingEnabled="false" />
+                </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
@@ -1055,6 +1890,7 @@ dependencies {
                     android:layout_marginTop="8dp"
                     android:fontFamily="monospace"
                     android:textColor="@color/spark_sent"
+                    android:textDirection="ltr"
                     android:textSize="12sp" />
 
                 <TextView
@@ -1064,6 +1900,7 @@ dependencies {
                     android:layout_marginTop="4dp"
                     android:fontFamily="monospace"
                     android:textColor="@color/spark_recv"
+                    android:textDirection="ltr"
                     android:textSize="12sp" />
 
                 <${pkg}.ui.SparklineView
@@ -1094,6 +1931,7 @@ dependencies {
                     android:fontFamily="monospace"
                     android:text="Active: 0 · Recent: 0"
                     android:textColor="@color/text_secondary"
+                    android:textDirection="ltr"
                     android:textSize="12sp" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
@@ -1271,9 +2109,12 @@ dependencies {
                             android:id="@+id/edtUpstreamPort"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
+                            android:digits="0123456789"
                             android:fontFamily="monospace"
                             android:inputType="number"
-                            android:text="${config.httpPort}" />
+                            android:maxLength="5"
+                            android:text="${config.httpPort}"
+                            android:textDirection="ltr" />
                     </com.google.android.material.textfield.TextInputLayout>
                 </LinearLayout>
 
@@ -1413,6 +2254,7 @@ dependencies {
             android:layout_height="wrap_content"
             android:fontFamily="monospace"
             android:textColor="@color/text_primary"
+            android:textDirection="ltr"
             android:textSize="13sp" />
 
         <TextView
@@ -1449,7 +2291,114 @@ dependencies {
     android:paddingHorizontal="4dp"
     android:paddingVertical="2dp"
     android:textColor="@color/text_secondary"
+    android:textDirection="ltr"
     android:textSize="11sp" />
+`,
+    },
+    {
+      path: 'app/src/main/res/layout/item_pac_row.xml',
+      language: 'xml',
+      category: 'layout',
+      description: 'PAC URL row with interface label, Copy button, and QR button.',
+      content: `<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:gravity="center_vertical"
+    android:minHeight="48dp"
+    android:orientation="horizontal"
+    android:paddingVertical="6dp">
+
+    <LinearLayout
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:orientation="vertical">
+
+        <TextView
+            android:id="@+id/txtPacUrl"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:ellipsize="middle"
+            android:fontFamily="monospace"
+            android:singleLine="true"
+            android:textColor="@color/text_primary"
+            android:textDirection="ltr"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/txtPacMeta"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textColor="@color/text_tertiary"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/btnPacCopy"
+        style="@style/Widget.Material3.Button.TextButton"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:minWidth="44dp"
+        android:text="@string/action_copy"
+        android:textSize="12sp" />
+
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/btnPacQr"
+        style="@style/Widget.Material3.Button.TextButton"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:minWidth="40dp"
+        android:text="@string/action_qr"
+        android:textSize="12sp" />
+
+</LinearLayout>
+`,
+    },
+    {
+      path: 'app/src/main/res/layout/dialog_qr_code.xml',
+      language: 'xml',
+      category: 'layout',
+      description: 'Dialog layout displaying a generated QR bitmap, copyable URL, and setup hint.',
+      content: `<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:gravity="center_horizontal"
+    android:orientation="vertical"
+    android:padding="20dp">
+
+    <ImageView
+        android:id="@+id/imgQrCode"
+        android:layout_width="220dp"
+        android:layout_height="220dp"
+        android:background="@android:color/white"
+        android:contentDescription="QR code"
+        android:padding="8dp"
+        android:scaleType="fitCenter" />
+
+    <TextView
+        android:id="@+id/txtQrUrl"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="14dp"
+        android:fontFamily="monospace"
+        android:gravity="center"
+        android:textColor="@color/text_primary"
+        android:textDirection="ltr"
+        android:textIsSelectable="true"
+        android:textSize="12sp" />
+
+    <TextView
+        android:id="@+id/txtQrHint"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:gravity="center"
+        android:textColor="@color/text_secondary"
+        android:textSize="12sp" />
+
+</LinearLayout>
 `,
     },
   ];

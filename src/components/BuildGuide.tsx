@@ -4,6 +4,22 @@ interface BuildGuideProps {
   config: ProjectConfig;
 }
 
+const SURVIVABILITY_ITEMS = [
+  'Foreground service type specialUse (never dataSync) with android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE = "local network proxy server".',
+  'All 8 permissions declared: FOREGROUND_SERVICE, FOREGROUND_SERVICE_SPECIAL_USE, POST_NOTIFICATIONS, REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, RECEIVE_BOOT_COMPLETED, INTERNET, ACCESS_NETWORK_STATE, ACCESS_WIFI_STATE (plus WAKE_LOCK).',
+  'Runtime POST_NOTIFICATIONS permission gate on Android 13+ before starting the foreground service.',
+  'startForeground called immediately at the top of onStartCommand (within 5 seconds) with an ongoing notification showing active IP, port(s), and a Stop action.',
+  'PARTIAL_WAKE_LOCK held automatically whenever any server is running and released cleanly on stop.',
+  'PowerManager.isIgnoringBatteryOptimizations checked on launch and resume; shows a battery exemption card launching ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS only while not exempt.',
+  'First-run OEM killer guide (OemSetupActivity) targeting Xiaomi/Redmi/POCO HyperOS first, then Samsung, Huawei, Oppo, and Vivo, hiding the Open Settings button when no intent resolves.',
+  'START_STICKY returned from onStartCommand so Android recreates the service and restarts enabled listeners after process death.',
+  'BootCompletedReceiver registered for BOOT_COMPLETED to restart saved servers when start-on-boot is enabled.',
+  'ConnectivityManager.NetworkCallback refreshes IPv4 addresses and debounces a listener rebind whenever the active network or hotspot changes.',
+  'Dedicated CoroutineScope(SupervisorJob() + Dispatchers.IO) per server; tracks every open client and remote socket and closes them all on stop.',
+  'Full teardown in both onDestroy and onTaskRemoved: closes sockets, releases wake lock, and cancels the ongoing notification.',
+  'Honest UI state: switches reflect actual bound ServerSocket status and display a notice banner if Android killed or restarted the service.',
+];
+
 export function BuildGuide({ config }: BuildGuideProps) {
   const appName = config.appName.trim() || 'ProxyRelay';
 
@@ -11,23 +27,97 @@ export function BuildGuide({ config }: BuildGuideProps) {
     <div className="mx-auto max-w-[1040px] space-y-8 px-4 py-8 sm:px-6 lg:px-8">
       <div>
         <h1 className="font-display text-2xl font-semibold tracking-tight text-[#0F172A]">
-          Build &amp; Acceptance Guide
+          Build &amp; Background Survivability Guide
         </h1>
         <p className="mt-2 text-sm leading-relaxed text-[#475569]">
-          Everything needed to compile <span className="font-medium text-[#0F172A]">{appName}</span>{' '}
-          in Android Studio, understand its Android 15 foreground service configuration, and verify
-          VPN-backed hotspot routing.
+          Summary of the 13 reliability guarantees built into{' '}
+          <span className="font-medium text-[#0F172A]">{appName}</span> plus Android Studio build
+          and hotspot/VPN verification steps.
         </p>
       </div>
 
-      {/* Step-by-step build cards */}
+      {/* Client Setup Modes */}
+      <section className="rounded-xl border border-[#E2E8F0] bg-white p-6">
+        <h2 className="text-base font-semibold text-[#0F172A]">Client Setup Modes &amp; /setup Page</h2>
+        <p className="mt-1.5 text-sm leading-relaxed text-[#475569]">
+          The Server tab provides two setup modes: <strong>Automatic</strong> lists each
+          interface&rsquo;s <code className="font-mono text-xs">http://IP:{config.pacPort}/proxy.pac</code>{' '}
+          with Copy and QR code buttons plus the Windows path (<em>Settings, Network &amp; Internet, Proxy, Use setup script</em>), while{' '}
+          <strong>Manual</strong> lists plain IP and port values. Opening{' '}
+          <code className="font-mono text-xs">http://IP:{config.pacPort}/setup</code> in any client
+          browser serves a self-contained HTML page repeating both options.
+        </p>
+      </section>
+
+      {/* 4-Item Setup Checklist */}
+      <section className="rounded-xl border border-[#E2E8F0] bg-white p-6">
+        <h2 className="text-base font-semibold text-[#0F172A]">4-Item Setup Checklist Screen</h2>
+        <p className="mt-1.5 text-sm text-[#475569]">
+          Each check displays a live green (<strong>Ready</strong>) or red (<strong>Blocked</strong>)
+          status and links directly to the relevant Android setting:
+        </p>
+        <ol className="mt-4 space-y-2.5 text-sm leading-relaxed text-[#334155]">
+          <li className="flex gap-3">
+            <span className="w-6 shrink-0 font-mono text-xs font-medium text-[#2563EB]">01.</span>
+            <span>
+              <strong>Battery (Unrestricted):</strong> opens this app&rsquo;s battery settings. On
+              Xiaomi, Redmi, and POCO devices, also instructs enabling Autostart and shows the OEM
+              Autostart shortcut when resolvable.
+            </span>
+          </li>
+          <li className="flex gap-3">
+            <span className="w-6 shrink-0 font-mono text-xs font-medium text-[#2563EB]">02.</span>
+            <span>
+              <strong>Notifications:</strong> requests <code className="font-mono text-xs">POST_NOTIFICATIONS</code>{' '}
+              at runtime and opens app notification settings whenever notifications are off.
+            </span>
+          </li>
+          <li className="flex gap-3">
+            <span className="w-6 shrink-0 font-mono text-xs font-medium text-[#2563EB]">03.</span>
+            <span>
+              <strong>Local network permissions (Android 14+):</strong> declares and requests{' '}
+              <code className="font-mono text-xs">ACCESS_LOCAL_NETWORK</code>,{' '}
+              <code className="font-mono text-xs">USE_LOOPBACK_INTERFACE</code>, and{' '}
+              <code className="font-mono text-xs">NEARBY_WIFI_DEVICES</code>, and flips red with the
+              exact OS exception if binding to <code className="font-mono text-xs">0.0.0.0</code> is
+              blocked.
+            </span>
+          </li>
+          <li className="flex gap-3">
+            <span className="w-6 shrink-0 font-mono text-xs font-medium text-[#2563EB]">04.</span>
+            <span>
+              <strong>VPN LAN / local network traffic:</strong> reminds the user to enable local
+              network / LAN access in their VPN app so hotspot clients can reach the phone.
+            </span>
+          </li>
+        </ol>
+      </section>
+
+      {/* 13-point Background Survivability Checklist */}
+      <section className="rounded-xl border border-[#E2E8F0] bg-white p-6">
+        <h2 className="text-base font-semibold text-[#0F172A]">
+          Background Survivability Implementation
+        </h2>
+        <ol className="mt-4 space-y-2.5 text-sm leading-relaxed text-[#334155]">
+          {SURVIVABILITY_ITEMS.map((item, idx) => (
+            <li key={idx} className="flex gap-3">
+              <span className="w-6 shrink-0 font-mono text-xs font-medium tabular-nums text-[#2563EB]">
+                {String(idx + 1).padStart(2, '0')}.
+              </span>
+              <span>{item}</span>
+            </li>
+          ))}
+        </ol>
+      </section>
+
+      {/* Build Steps */}
       <section className="grid grid-cols-1 gap-4 md:grid-cols-3">
         <div className="rounded-xl border border-[#E2E8F0] bg-white p-5">
           <div className="text-xs font-medium text-[#2563EB]">01. Extract &amp; Open</div>
           <h2 className="mt-1 text-base font-semibold text-[#0F172A]">Android Studio Sync</h2>
           <p className="mt-2 text-sm leading-relaxed text-[#475569]">
-            Unzip the downloaded archive and open the folder in Android Studio Ladybug (2024.2+) or
-            newer. Gradle 8.9 and AGP 8.7.3 sync automatically using JDK 17.
+            Unzip the archive and open in Android Studio Ladybug (2024.2+) or newer. Gradle 8.9 and
+            AGP 8.7.3 sync automatically using JDK 17.
           </p>
         </div>
 
@@ -36,102 +126,40 @@ export function BuildGuide({ config }: BuildGuideProps) {
           <h2 className="mt-1 text-base font-semibold text-[#0F172A]">Verify Parsers</h2>
           <p className="mt-2 text-sm leading-relaxed text-[#475569]">
             Run <code className="rounded bg-[#F1F5F9] px-1 py-0.5 text-xs">./gradlew testDebugUnitTest</code>{' '}
-            to verify HTTP CONNECT parsing, Basic auth decoding, SOCKS5 greeting framing, and PAC
-            script generation.
+            to verify HTTP CONNECT parsing, Basic auth decoding, SOCKS5 greetings, and PAC output.
           </p>
         </div>
 
         <div className="rounded-xl border border-[#E2E8F0] bg-white p-5">
           <div className="text-xs font-medium text-[#2563EB]">03. Install on Phone</div>
-          <h2 className="mt-1 text-base font-semibold text-[#0F172A]">Grant Permissions</h2>
+          <h2 className="mt-1 text-base font-semibold text-[#0F172A]">Complete OEM Setup</h2>
           <p className="mt-2 text-sm leading-relaxed text-[#475569]">
-            Deploy to an Android {config.minSdk === 26 ? '8.0' : `API ${config.minSdk}`}+ device.
-            Approve notification access on Android 13+ so the active port and Stop button stay
-            visible.
+            On first launch, follow the OEM Autostart &amp; No restrictions screen, approve
+            notifications, and exempt battery optimisation.
           </p>
         </div>
       </section>
 
-      {/* Architecture diagram */}
+      {/* Architecture */}
       <section className="rounded-xl border border-[#E2E8F0] bg-white p-6">
-        <h2 className="text-base font-semibold text-[#0F172A]">Traffic Routing Architecture</h2>
-        <p className="mt-1.5 text-sm text-[#475569]">
-          Because outbound sockets are opened directly by {appName}&rsquo;s own process, Android
-          routes them through whatever VPN tunnel is active on the phone — without root.
-        </p>
+        <h2 className="text-base font-semibold text-[#0F172A]">Service Lifecycle &amp; Rebind Flow</h2>
         <pre className="thin-scroll mt-4 overflow-x-auto rounded-lg bg-[#0F172A] p-4 font-mono text-xs leading-relaxed text-[#E2E8F0]">
-{`Client Device (Laptop / TV / Phone on Wi-Fi or Hotspot)
-  │  Manual HTTP (:${config.httpPort})  |  SOCKS5/4 (:${config.socksPort})  |  PAC (:${config.pacPort}/proxy.pac)
-  ▼
-${appName} — ProxyForegroundService (Android 15 specialUse + WakeLock)
-  ├── HttpProxyServer   (plain HTTP + CONNECT tunnel + HTTP Basic auth)
-  ├── SocksProxyServer  (SOCKS5 RFC 1928/1929 + SOCKS4/4a fallback)
-  └── PacHttpServer     (serves /proxy.pac pointing at HTTP :${config.httpPort})
-  │  Outbound sockets opened by app process
-  ▼
-Active Android VPN Interface (tun0 / WireGuard / OpenVPN)
-  │
-  ▼
-Internet (exits with phone VPN IP)`}
+{`BOOT_COMPLETED (if start-on-boot enabled)   ServerFragment toggle (POST_NOTIFICATIONS checked)
+              │                                            │
+              └───────────────────┬────────────────────────┘
+                                  ▼
+             ProxyForegroundService (specialUse · START_STICKY)
+               ├─ startForeground() < 5s (IP + ports + Stop action)
+               ├─ PARTIAL_WAKE_LOCK acquired while any server runs
+               ├─ NetworkCallback → refresh IPs + debounced rebind (500ms)
+               ├─ HttpProxyServer  (own SupervisorJob scope + openSockets set)
+               ├─ SocksProxyServer (own SupervisorJob scope + openSockets set)
+               └─ PacHttpServer    (own SupervisorJob scope + openSockets set)
+                                  │
+                     onTaskRemoved / onDestroy / Stop
+                                  ▼
+       Close all sockets · Cancel scopes · Release WakeLock · Cancel notification`}
         </pre>
-      </section>
-
-      {/* Android 15 Foreground Service Note */}
-      <section className="rounded-xl border border-[#E2E8F0] bg-white p-6">
-        <h2 className="text-base font-semibold text-[#0F172A]">
-          Why Android 15 Uses <code className="font-mono text-sm">specialUse</code>
-        </h2>
-        <p className="mt-2 text-sm leading-relaxed text-[#475569]">
-          Android 15 (<code className="font-mono text-xs">targetSdk {config.targetSdk}</code>)
-          caps <code className="font-mono text-xs">dataSync</code> foreground services at 6 hours
-          per 24-hour period and terminates them via <code className="font-mono text-xs">onTimeout()</code>.
-          To keep user-initiated local proxies running reliably with the screen off, the manifest
-          declares <code className="font-mono text-xs">FOREGROUND_SERVICE_SPECIAL_USE</code> and
-          the mandatory <code className="font-mono text-xs">PROPERTY_SPECIAL_USE_FGS_SUBTYPE</code>{' '}
-          explanation alongside an optional <code className="font-mono text-xs">PARTIAL_WAKE_LOCK</code>{' '}
-          toggle and battery optimization exemption button.
-        </p>
-      </section>
-
-      {/* Acceptance Checklist */}
-      <section className="rounded-xl border border-[#E2E8F0] bg-white p-6">
-        <h2 className="text-base font-semibold text-[#0F172A]">Acceptance Verification</h2>
-        <ol className="mt-3 space-y-2.5 text-sm text-[#334155]">
-          <li className="flex gap-3">
-            <span className="font-mono text-xs font-medium text-[#2563EB] tabular-nums">1.</span>
-            <span>Connect the Android phone to your VPN and enable its Wi-Fi Hotspot.</span>
-          </li>
-          <li className="flex gap-3">
-            <span className="font-mono text-xs font-medium text-[#2563EB] tabular-nums">2.</span>
-            <span>
-              In {appName}, enable the HTTP proxy on port{' '}
-              <code className="font-mono text-xs">{config.httpPort}</code>, keep WakeLock on, and
-              tap <strong>Disable battery optimization</strong>.
-            </span>
-          </li>
-          <li className="flex gap-3">
-            <span className="font-mono text-xs font-medium text-[#2563EB] tabular-nums">3.</span>
-            <span>
-              Read the hotspot interface IPv4 (<code className="font-mono text-xs">ap0</code> /{' '}
-              <code className="font-mono text-xs">swlan0</code>) from the IP Addresses list.
-            </span>
-          </li>
-          <li className="flex gap-3">
-            <span className="font-mono text-xs font-medium text-[#2563EB] tabular-nums">4.</span>
-            <span>
-              On a second device connected to the hotspot, set its manual proxy to{' '}
-              <code className="font-mono text-xs">&lt;phone-ip&gt;:{config.httpPort}</code> (or PAC
-              URL <code className="font-mono text-xs">http://&lt;phone-ip&gt;:{config.pacPort}/proxy.pac</code>).
-            </span>
-          </li>
-          <li className="flex gap-3">
-            <span className="font-mono text-xs font-medium text-[#2563EB] tabular-nums">5.</span>
-            <span>
-              Verify the second device&rsquo;s browser exits with the phone&rsquo;s VPN IP and stays
-              alive after locking the phone screen for 60+ minutes.
-            </span>
-          </li>
-        </ol>
       </section>
     </div>
   );

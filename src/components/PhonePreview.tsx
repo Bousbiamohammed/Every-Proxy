@@ -1,13 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   Check,
   Copy,
+  QrCode,
   RefreshCw,
+  Router,
   Shield,
   Smartphone,
   Trash2,
   Wifi,
-  Router,
+  X,
 } from 'lucide-react';
 import { buildPacScript } from '../android/projectGenerator';
 import type {
@@ -34,8 +37,17 @@ function formatBytes(bytes: number): string {
 }
 
 function formatTime(): string {
-  const now = new Date();
-  return now.toTimeString().slice(0, 8);
+  return new Intl.DateTimeFormat('en-US', {
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    numberingSystem: 'latn',
+  }).format(new Date());
+}
+
+function sanitizeDigitsOnly(value: string): string {
+  return value.replace(/[^0-9]/g, '').slice(0, 5);
 }
 
 const INITIAL_INTERFACES: NetworkIface[] = [
@@ -54,9 +66,28 @@ const KIND_LABELS: Record<NetworkIface['kind'], string> = {
 
 export function PhonePreview({ config }: PhonePreviewProps) {
   const [phoneTab, setPhoneTab] = useState<'server' | 'client'>('server');
-  const [interfaces, setInterfaces] = useState<NetworkIface[]>(INITIAL_INTERFACES);
-  const [wakeLock, setWakeLock] = useState(true);
+  const [showOemScreen, setShowOemScreen] = useState(false);
+  const [showChecklistScreen, setShowChecklistScreen] = useState(false);
+  const [showSetupPagePreview, setShowSetupPagePreview] = useState(false);
+  const [setupMode, setSetupMode] = useState<'automatic' | 'manual'>('automatic');
+  const [qrModal, setQrModal] = useState<{
+    title: string;
+    url: string;
+    hint: string;
+    dataUrl: string;
+  } | null>(null);
+  const [oemIntentResolves, setOemIntentResolves] = useState(true);
+  const [isXiaomiDevice, setIsXiaomiDevice] = useState(true);
+  const [notifGranted, setNotifGranted] = useState(true);
   const [batteryExempt, setBatteryExempt] = useState(false);
+  const [localNetGranted, setLocalNetGranted] = useState(true);
+  const [localNetBindError, setLocalNetBindError] = useState<string | null>(null);
+  const [vpnLanConfirmed, setVpnLanConfirmed] = useState(false);
+  const [startOnBoot, setStartOnBoot] = useState(false);
+  const [systemNotice, setSystemNotice] = useState<string | null>(null);
+  const [needsRestart, setNeedsRestart] = useState(false);
+
+  const [interfaces, setInterfaces] = useState<NetworkIface[]>(INITIAL_INTERFACES);
 
   const [httpSrv, setHttpSrv] = useState<ServerState>({
     enabled: true,
@@ -121,14 +152,7 @@ export function PhonePreview({ config }: PhonePreviewProps) {
       timestamp: formatTime(),
       level: 'info',
       tag: 'SVC',
-      message: 'Partial wake lock acquired',
-    },
-    {
-      id: 'init-4',
-      timestamp: formatTime(),
-      level: 'info',
-      tag: 'HTTP',
-      message: 'CONNECT example.com:443 via tun0',
+      message: 'PARTIAL_WAKE_LOCK acquired',
     },
   ]);
 
@@ -145,26 +169,16 @@ export function PhonePreview({ config }: PhonePreviewProps) {
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<UpstreamTestResult | null>(null);
 
-  // Sync default ports when config bar changes (only while stopped or default)
   useEffect(() => {
-    setHttpSrv((prev) => ({
-      ...prev,
-      port: String(config.httpPort),
-    }));
+    setHttpSrv((prev) => ({ ...prev, port: String(config.httpPort) }));
   }, [config.httpPort]);
 
   useEffect(() => {
-    setSocksSrv((prev) => ({
-      ...prev,
-      port: String(config.socksPort),
-    }));
+    setSocksSrv((prev) => ({ ...prev, port: String(config.socksPort) }));
   }, [config.socksPort]);
 
   useEffect(() => {
-    setPacSrv((prev) => ({
-      ...prev,
-      port: String(config.pacPort),
-    }));
+    setPacSrv((prev) => ({ ...prev, port: String(config.pacPort) }));
   }, [config.pacPort]);
 
   const anyRunning =
@@ -177,7 +191,7 @@ export function PhonePreview({ config }: PhonePreviewProps) {
     [interfaces]
   );
 
-  const primaryIp = activeIfaces[0]?.ip ?? '127.0.0.1';
+  const primaryIp = activeIfaces[0]?.ip ?? '0.0.0.0';
   const hasVpn = interfaces.some((i) => i.id === 'tun0' && i.active);
 
   const addLog = (tag: LogEntry['tag'], level: LogEntry['level'], message: string) => {
@@ -193,7 +207,6 @@ export function PhonePreview({ config }: PhonePreviewProps) {
     ]);
   };
 
-  // Simulated 1-second traffic ticker matching TrafficMeter.kt
   useEffect(() => {
     const id = window.setInterval(() => {
       if (!anyRunning) {
@@ -231,21 +244,39 @@ export function PhonePreview({ config }: PhonePreviewProps) {
     copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1600);
   };
 
-  const validateAndToggle = (
-    kind: 'HTTP' | 'SOCKS' | 'PAC',
-    enable: boolean
-  ) => {
-    const getSetter = () => {
-      if (kind === 'HTTP') return setHttpSrv;
-      if (kind === 'SOCKS') return setSocksSrv;
-      return setPacSrv;
-    };
+  const openQrModal = async (title: string, url: string, hint: string) => {
+    try {
+      const dataUrl = await QRCode.toDataURL(url, {
+        width: 220,
+        margin: 1,
+        color: { dark: '#0F172A', light: '#FFFFFF' },
+      });
+      setQrModal({ title, url, hint, dataUrl });
+    } catch {
+      addLog('PAC', 'error', `Failed to generate QR code for ${url}`);
+    }
+  };
+
+  const validateAndToggle = (kind: 'HTTP' | 'SOCKS' | 'PAC', enable: boolean) => {
+    const setter =
+      kind === 'HTTP' ? setHttpSrv : kind === 'SOCKS' ? setSocksSrv : setPacSrv;
     const current = kind === 'HTTP' ? httpSrv : kind === 'SOCKS' ? socksSrv : pacSrv;
-    const setter = getSetter();
 
     if (!enable) {
       setter((s) => ({ ...s, enabled: false, status: 'stopped', error: null }));
-      addLog(kind, 'info', `Stopped on port ${current.port}`);
+      addLog(kind, 'info', `Stopped and closed all sockets on port ${current.port}`);
+      return;
+    }
+
+    // Android 13+ runtime POST_NOTIFICATIONS gate BEFORE starting foreground service
+    if (!notifGranted) {
+      setter((s) => ({
+        ...s,
+        enabled: false,
+        status: 'error',
+        error: 'Allow POST_NOTIFICATIONS first',
+      }));
+      addLog('SVC', 'warn', `Blocked ${kind} start: POST_NOTIFICATIONS denied`);
       return;
     }
 
@@ -262,13 +293,31 @@ export function PhonePreview({ config }: PhonePreviewProps) {
     if (kind !== 'PAC' && pacSrv.status === 'running') otherPorts.push(Number(pacSrv.port));
 
     if (otherPorts.includes(portNum)) {
+      const realErr = `BindException on 0.0.0.0:${portNum}: Address already in use`;
       setter((s) => ({
         ...s,
         enabled: false,
         status: 'error',
-        error: `Port ${portNum} already in use`,
+        error: realErr,
       }));
-      addLog(kind, 'error', `Bind failed: port ${portNum} already in use`);
+      setSystemNotice(`${kind} bind failed: ${realErr}`);
+      setNeedsRestart(false);
+      addLog(kind, 'error', realErr);
+      return;
+    }
+
+    if (!localNetGranted) {
+      const realErr = `SecurityException on 0.0.0.0:${portNum}: Permission denied (local network permission denied or blocked by OS)`;
+      setter((s) => ({
+        ...s,
+        enabled: false,
+        status: 'error',
+        error: realErr,
+      }));
+      setLocalNetBindError(realErr);
+      setSystemNotice(`${kind} bind failed: ${realErr}`);
+      setNeedsRestart(false);
+      addLog(kind, 'error', realErr);
       return;
     }
 
@@ -283,10 +332,13 @@ export function PhonePreview({ config }: PhonePreviewProps) {
         status: 'error',
         error: 'Enter username and password',
       }));
-      addLog(kind, 'warn', `Auth enabled without credentials`);
+      addLog(kind, 'warn', 'Auth enabled without credentials');
       return;
     }
 
+    setSystemNotice(null);
+    setNeedsRestart(false);
+    setLocalNetBindError(null);
     setter((s) => ({ ...s, enabled: true, status: 'running', error: null }));
     if (kind === 'PAC') {
       addLog('PAC', 'info', `Listening on 0.0.0.0:${portNum}/proxy.pac`);
@@ -303,7 +355,35 @@ export function PhonePreview({ config }: PhonePreviewProps) {
     setHttpSrv((s) => ({ ...s, enabled: false, status: 'stopped', error: null }));
     setSocksSrv((s) => ({ ...s, enabled: false, status: 'stopped', error: null }));
     setPacSrv((s) => ({ ...s, enabled: false, status: 'stopped', error: null }));
-    addLog('SVC', 'info', 'All servers stopped from notification action');
+    setSystemNotice(null);
+    setNeedsRestart(false);
+    addLog('SVC', 'info', 'Released sockets, wake lock, notification (Stopped by user)');
+  };
+
+  const simulateOsKill = () => {
+    if (!anyRunning) return;
+    setHttpSrv((s) =>
+      s.status === 'running' ? { ...s, status: 'stopped', error: 'Killed by system' } : s
+    );
+    setSocksSrv((s) =>
+      s.status === 'running' ? { ...s, status: 'stopped', error: 'Killed by system' } : s
+    );
+    setPacSrv((s) =>
+      s.status === 'running' ? { ...s, status: 'stopped', error: 'Killed by system' } : s
+    );
+    setSystemNotice('Service was stopped by Android while in the background. Servers are not running.');
+    setNeedsRestart(true);
+    addLog('SVC', 'error', 'Process killed by OS — honest state shown (stopped)');
+  };
+
+  const simulateStickyRestart = () => {
+    const ts = formatTime();
+    setHttpSrv((s) => (s.enabled ? { ...s, status: 'running', error: null } : s));
+    setSocksSrv((s) => (s.enabled ? { ...s, status: 'running', error: null } : s));
+    setPacSrv((s) => (s.enabled ? { ...s, status: 'running', error: null } : s));
+    setSystemNotice(`Service was killed and restarted by Android at ${ts}.`);
+    setNeedsRestart(false);
+    addLog('SVC', 'warn', `START_STICKY recreated service and rebound enabled listeners at ${ts}`);
   };
 
   const toggleInterface = (id: string) => {
@@ -317,6 +397,9 @@ export function PhonePreview({ config }: PhonePreviewProps) {
         'info',
         `${target.name} (${KIND_LABELS[target.kind]}) ${target.active ? 'disconnected' : 'connected'}`
       );
+      if (anyRunning) {
+        addLog('NET', 'info', 'Network/hotspot changed — rebinding active listeners');
+      }
     }
   };
 
@@ -363,38 +446,142 @@ export function PhonePreview({ config }: PhonePreviewProps) {
 
   const currentSample = samples[samples.length - 1] ?? { sentBps: 0, recvBps: 0 };
   const pacPreview = buildPacScript(primaryIp, Number(httpSrv.port) || config.httpPort);
+  const localNetReady = localNetGranted && !localNetBindError;
+  const checklistReadyCount = [batteryExempt, notifGranted, localNetReady, vpnLanConfirmed].filter(
+    Boolean
+  ).length;
+
+  const triggerSimulatedLocalNetBlock = () => {
+    const portNum = Number(httpSrv.port) || config.httpPort;
+    const realErr = `SecurityException on 0.0.0.0:${portNum}: Permission denied (local network permission denied or blocked by OS)`;
+    setLocalNetGranted(false);
+    setLocalNetBindError(realErr);
+    setHttpSrv((s) => ({ ...s, enabled: false, status: 'error', error: realErr }));
+    setSystemNotice(`HTTP bind failed: ${realErr}`);
+    setNeedsRestart(false);
+    addLog('HTTP', 'error', realErr);
+  };
 
   return (
     <div className="mx-auto grid max-w-[1440px] grid-cols-1 gap-8 px-4 py-8 sm:px-6 lg:grid-cols-12 lg:items-start lg:px-8">
-      {/* Left Column: Simulation Controls, Notification Preview & PAC Output */}
+      {/* Left Column: Background Survivability Simulation Controls */}
       <div className="flex flex-col gap-6 lg:col-span-5">
         <div>
           <h1 className="font-display text-2xl font-semibold tracking-tight text-[#0F172A] text-balance sm:text-3xl">
-            Every Proxy-style Android server, ready to compile.
+            Every Proxy-style Android server, hardened for background survival.
           </h1>
           <p className="mt-2.5 text-sm leading-relaxed text-[#475569]">
-            This interactive phone simulates the generated Kotlin and XML Material Components app.
-            Toggle servers, edit separate HTTP and SOCKS credentials, flip hotspot or VPN
-            interfaces, and download the complete Android Studio project when ready.
+            Test how the Kotlin and XML Material Components app handles Android 15{' '}
+            <code className="font-mono text-xs">specialUse</code> foreground rules, runtime
+            notification permission, battery optimisation, OEM killer setup, network rebinding, and
+            honest restart states.
           </p>
         </div>
 
-        {/* Simulated Environment Toggles */}
+        {/* Android Lifecycle & Permission Simulator */}
+        <div className="rounded-xl border border-[#E2E8F0] bg-white p-5">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-[#0F172A]">OS &amp; Survivability Controls</h2>
+            <span className="text-xs text-[#64748B]">Preview</span>
+          </div>
+
+          <div className="mt-3 divide-y divide-[#F1F5F9]">
+            <ToggleRow
+              label="POST_NOTIFICATIONS granted"
+              hint="Required on Android 13+ before starting"
+              checked={notifGranted}
+              onToggle={() => setNotifGranted((v) => !v)}
+            />
+            <ToggleRow
+              label="Battery optimisation exempt"
+              hint="Hides warning card when ignoring Doze"
+              checked={batteryExempt}
+              onToggle={() => setBatteryExempt((v) => !v)}
+            />
+            <ToggleRow
+              label="OEM settings intent resolves"
+              hint="Shows/hides Open OEM Settings button"
+              checked={oemIntentResolves}
+              onToggle={() => setOemIntentResolves((v) => !v)}
+            />
+            <ToggleRow
+              label="Local network permissions granted"
+              hint="ACCESS_LOCAL_NETWORK / NEARBY_WIFI_DEVICES"
+              checked={localNetGranted}
+              onToggle={() => {
+                setLocalNetGranted((v) => {
+                  const next = !v;
+                  if (next) setLocalNetBindError(null);
+                  return next;
+                });
+              }}
+            />
+            <ToggleRow
+              label="Xiaomi / Redmi / POCO device"
+              hint="Shows Autostart step under Battery item"
+              checked={isXiaomiDevice}
+              onToggle={() => setIsXiaomiDevice((v) => !v)}
+            />
+          </div>
+
+          <div className="mt-4 flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setShowSetupPagePreview(false);
+                setShowOemScreen(false);
+                setShowChecklistScreen((v) => !v);
+              }}
+              className="min-h-[34px] rounded-md border border-[#2563EB] bg-[#EFF6FF] px-3 text-xs font-medium text-[#2563EB] hover:bg-[#DBEAFE] cursor-pointer"
+            >
+              {showChecklistScreen ? 'Close checklist' : `Setup checklist (${checklistReadyCount}/4)`}
+            </button>
+            <button
+              type="button"
+              onClick={triggerSimulatedLocalNetBlock}
+              className="min-h-[34px] rounded-md border border-[#E2E8F0] px-3 text-xs font-medium text-[#B91C1C] hover:bg-[#FEF2F2] cursor-pointer"
+            >
+              Simulate 0.0.0.0 block
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowSetupPagePreview(false);
+                setShowChecklistScreen(false);
+                setShowOemScreen((v) => !v);
+              }}
+              className="min-h-[34px] rounded-md border border-[#E2E8F0] px-3 text-xs font-medium text-[#0F172A] hover:bg-[#F1F5F9] cursor-pointer"
+            >
+              {showOemScreen ? 'Close OEM screen' : 'OEM guide'}
+            </button>
+            <button
+              type="button"
+              onClick={simulateOsKill}
+              disabled={!anyRunning}
+              className="min-h-[34px] rounded-md border border-[#E2E8F0] px-3 text-xs font-medium text-[#B45309] hover:bg-[#FFFBEB] disabled:opacity-50 cursor-pointer"
+            >
+              Simulate OS kill
+            </button>
+            <button
+              type="button"
+              onClick={simulateStickyRestart}
+              className="min-h-[34px] rounded-md border border-[#E2E8F0] px-3 text-xs font-medium text-[#2563EB] hover:bg-[#EFF6FF] cursor-pointer"
+            >
+              Simulate START_STICKY
+            </button>
+          </div>
+        </div>
+
+        {/* Simulated Phone Network */}
         <div className="rounded-xl border border-[#E2E8F0] bg-white p-5">
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold text-[#0F172A]">Simulated Phone Network</h2>
-            <span className="text-xs text-[#64748B]">Browser preview</span>
+            <span className="text-xs text-[#64748B]">Triggers rebind</span>
           </div>
-          <p className="mt-1 text-xs text-[#64748B]">
-            Toggle interfaces to verify live IP discovery and PAC URL regeneration.
-          </p>
 
-          <div className="mt-4 divide-y divide-[#F1F5F9]">
+          <div className="mt-3 divide-y divide-[#F1F5F9]">
             {interfaces.map((iface) => (
-              <div
-                key={iface.id}
-                className="flex min-h-[44px] items-center justify-between py-2"
-              >
+              <div key={iface.id} className="flex min-h-[44px] items-center justify-between py-2">
                 <div className="flex items-center gap-3">
                   {iface.kind === 'vpn' ? (
                     <Shield className="h-4 w-4 text-[#475569]" aria-hidden="true" />
@@ -435,11 +622,11 @@ export function PhonePreview({ config }: PhonePreviewProps) {
           </div>
         </div>
 
-        {/* Foreground Service Notification Preview */}
+        {/* Ongoing Foreground Notification Preview */}
         <div className="rounded-xl border border-[#E2E8F0] bg-white p-5">
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold text-[#0F172A]">Foreground Notification</h2>
-            <span className="text-xs text-[#64748B]">Android 15 · specialUse</span>
+            <span className="text-xs text-[#64748B]">specialUse · ongoing</span>
           </div>
 
           {anyRunning ? (
@@ -450,10 +637,10 @@ export function PhonePreview({ config }: PhonePreviewProps) {
                     {config.appName || 'ProxyRelay'} is running
                   </div>
                   <div className="mt-0.5 font-mono text-xs tabular-nums text-[#475569]">
-                    {activePortsLabel}
+                    {primaryIp} · {activePortsLabel}
                   </div>
                   <div className="mt-1 text-[11px] text-[#64748B]">
-                    WakeLock: {wakeLock ? 'Held' : 'Released'} · Outbound via {hasVpn ? 'tun0 (VPN)' : 'direct network'}
+                    PARTIAL_WAKE_LOCK: Held · Outbound: {hasVpn ? 'tun0 (VPN)' : 'direct'}
                   </div>
                 </div>
                 <button
@@ -467,13 +654,12 @@ export function PhonePreview({ config }: PhonePreviewProps) {
             </div>
           ) : (
             <p className="mt-2.5 text-xs text-[#64748B]">
-              No servers active. Toggle HTTP, SOCKS, or PAC on the phone preview to start the
-              persistent notification.
+              Service stopped. Notification cancelled and PARTIAL_WAKE_LOCK released.
             </p>
           )}
         </div>
 
-        {/* Live PAC File Output */}
+        {/* Live PAC Preview */}
         <div className="rounded-xl border border-[#E2E8F0] bg-white p-5">
           <div className="flex items-center justify-between gap-2">
             <div>
@@ -501,445 +687,1038 @@ export function PhonePreview({ config }: PhonePreviewProps) {
         </div>
       </div>
 
-      {/* Right Column: Interactive Android Material 3 Device Frame */}
+      {/* Right Column: Interactive Android Device Frame */}
       <div className="flex justify-center lg:col-span-7">
         <div className="w-full max-w-[420px] rounded-[2.25rem] border-[6px] border-[#0F172A] bg-[#F7F8FA] p-0.5 shadow-xl shadow-slate-900/10">
           <div className="overflow-hidden rounded-[1.85rem] bg-[#F7F8FA]">
-            {/* Android Status Bar */}
+            {/* Status Bar */}
             <div className="flex items-center justify-between bg-white px-5 pt-2.5 pb-1 text-[11px] font-medium tabular-nums text-[#0F172A]">
-              <span>10:24</span>
+              <span>10:54</span>
               <span className="h-2.5 w-16 rounded-full bg-[#0F172A]" aria-hidden="true" />
               <span>{hasVpn ? 'VPN · Wi-Fi' : 'Wi-Fi'}</span>
             </div>
 
-            {/* MaterialToolbar */}
-            <div className="bg-white px-4 pt-2 pb-1">
-              <div className="flex items-center justify-between">
-                <span className="font-display text-lg font-semibold text-[#0F172A]">
-                  {config.appName || 'ProxyRelay'}
-                </span>
-                <span className="text-[11px] text-[#64748B]">
-                  {anyRunning ? 'Active' : 'Idle'}
-                </span>
-              </div>
-            </div>
-
-            {/* Two-Tab Material TabLayout: Server | Client */}
-            <div className="grid grid-cols-2 border-b border-[#E2E8F0] bg-white">
-              <button
-                type="button"
-                onClick={() => setPhoneTab('server')}
-                className={`relative py-2.5 text-sm font-medium transition-colors cursor-pointer ${
-                  phoneTab === 'server' ? 'text-[#2563EB]' : 'text-[#475569]'
-                }`}
-              >
-                Server
-                {phoneTab === 'server' && (
-                  <span className="absolute right-8 bottom-0 left-8 h-[2.5px] rounded-t bg-[#2563EB]" />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => setPhoneTab('client')}
-                className={`relative py-2.5 text-sm font-medium transition-colors cursor-pointer ${
-                  phoneTab === 'client' ? 'text-[#2563EB]' : 'text-[#475569]'
-                }`}
-              >
-                Client
-                {phoneTab === 'client' && (
-                  <span className="absolute right-8 bottom-0 left-8 h-[2.5px] rounded-t bg-[#2563EB]" />
-                )}
-              </button>
-            </div>
-
-            {/* Scrollable Android Fragment Viewport */}
-            <div className="phone-scroll max-h-[680px] overflow-y-auto p-3.5 space-y-3">
-              {phoneTab === 'server' ? (
-                <>
-                  {/* Server Cards */}
-                  <ServerCard
-                    title="HTTP / HTTPS Proxy"
-                    endpoint={`0.0.0.0:${httpSrv.port}`}
-                    state={httpSrv}
-                    showAuth
-                    onToggle={(checked) => validateAndToggle('HTTP', checked)}
-                    onPortChange={(port) => setHttpSrv((s) => ({ ...s, port, error: null }))}
-                    onAuthToggle={(authEnabled) =>
-                      setHttpSrv((s) => ({ ...s, authEnabled, error: null }))
-                    }
-                    onUserChange={(username) => setHttpSrv((s) => ({ ...s, username }))}
-                    onPassChange={(password) => setHttpSrv((s) => ({ ...s, password }))}
-                  />
-
-                  <ServerCard
-                    title="SOCKS5 / SOCKS4 Proxy"
-                    endpoint={`0.0.0.0:${socksSrv.port}`}
-                    state={socksSrv}
-                    showAuth
-                    onToggle={(checked) => validateAndToggle('SOCKS', checked)}
-                    onPortChange={(port) => setSocksSrv((s) => ({ ...s, port, error: null }))}
-                    onAuthToggle={(authEnabled) =>
-                      setSocksSrv((s) => ({ ...s, authEnabled, error: null }))
-                    }
-                    onUserChange={(username) => setSocksSrv((s) => ({ ...s, username }))}
-                    onPassChange={(password) => setSocksSrv((s) => ({ ...s, password }))}
-                  />
-
-                  <ServerCard
-                    title="PAC Auto-Config Server"
-                    endpoint={`0.0.0.0:${pacSrv.port}/proxy.pac`}
-                    state={pacSrv}
-                    showAuth={false}
-                    onToggle={(checked) => validateAndToggle('PAC', checked)}
-                    onPortChange={(port) => setPacSrv((s) => ({ ...s, port, error: null }))}
-                  />
-
-                  {/* Screen-Off Persistence */}
-                  <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-[#0F172A]">
-                        Keep CPU awake (WakeLock)
-                      </span>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={wakeLock}
-                        onClick={() => {
-                          setWakeLock((v) => !v);
-                          addLog('SVC', 'info', `WakeLock ${wakeLock ? 'disabled' : 'enabled'}`);
-                        }}
-                        className={`relative h-5 w-9 rounded-full transition-colors cursor-pointer shrink-0 ${
-                          wakeLock ? 'bg-[#2563EB]' : 'bg-[#CBD5E1]'
-                        }`}
-                      >
-                        <span
-                          className={`absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white transition-transform ${
-                            wakeLock ? 'translate-x-4' : 'translate-x-0'
-                          }`}
-                        />
-                      </button>
+            {showSetupPagePreview ? (
+              /* Preview of served http://IP:pacPort/setup HTML page */
+              <div className="phone-scroll max-h-[736px] overflow-y-auto p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="truncate font-mono text-[10px] text-[#64748B]">
+                      http://{primaryIp}:{pacSrv.port}/setup
                     </div>
+                    <h2 className="font-display text-lg font-semibold text-[#0F172A]">
+                      {config.appName || 'ProxyRelay'} Client Setup
+                    </h2>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowSetupPagePreview(false)}
+                    className="text-xs font-medium text-[#2563EB] cursor-pointer shrink-0"
+                  >
+                    Back
+                  </button>
+                </div>
+                <p className="text-xs text-[#475569]">
+                  Configure this device using either option below.
+                </p>
+
+                <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5 space-y-2">
+                  <div className="text-xs font-semibold text-[#0F172A]">
+                    1. Automatic (PAC script)
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <code className="min-w-0 flex-1 truncate rounded-lg bg-[#F1F5F9] px-2.5 py-2 font-mono text-[11px] tabular-nums text-[#0F172A]">
+                      http://{primaryIp}:{pacSrv.port}/proxy.pac
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleCopy('setup-pac', `http://${primaryIp}:${pacSrv.port}/proxy.pac`)
+                      }
+                      className="h-8 rounded-lg bg-[#2563EB] px-3 text-xs font-medium text-white hover:bg-[#1D4ED8] cursor-pointer shrink-0"
+                    >
+                      {copiedKey === 'setup-pac' ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-[#475569]">
+                    On Windows: Settings, Network &amp; Internet, Proxy, Use setup script.
+                  </p>
+                </div>
+
+                <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5 space-y-2.5">
+                  <div className="text-xs font-semibold text-[#0F172A]">
+                    2. Manual (IP and port)
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="rounded-lg bg-[#F1F5F9] px-2.5 py-2">
+                      <div className="text-[10px] text-[#64748B]">IP address</div>
+                      <div className="font-mono text-xs tabular-nums text-[#0F172A]">
+                        {primaryIp}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-[#F1F5F9] px-2.5 py-2">
+                      <div className="text-[10px] text-[#64748B]">HTTP port</div>
+                      <div className="font-mono text-xs tabular-nums text-[#0F172A]">
+                        {httpSrv.port}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <code className="min-w-0 flex-1 truncate rounded-lg bg-[#F1F5F9] px-2.5 py-2 font-mono text-[11px] tabular-nums text-[#0F172A]">
+                      {primaryIp}:{httpSrv.port}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => handleCopy('setup-manual', `${primaryIp}:${httpSrv.port}`)}
+                      className="h-8 rounded-lg bg-[#2563EB] px-3 text-xs font-medium text-white hover:bg-[#1D4ED8] cursor-pointer shrink-0"
+                    >
+                      {copiedKey === 'setup-manual' ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                  <p className="text-[11px] font-mono tabular-nums text-[#475569]">
+                    SOCKS5/4 port: {socksSrv.port}
+                  </p>
+                </div>
+              </div>
+            ) : showChecklistScreen ? (
+              /* Live Green / Red 4-Item Setup Checklist Screen */
+              <div className="phone-scroll max-h-[736px] overflow-y-auto p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h2 className="font-display text-lg font-semibold text-[#0F172A]">
+                    Setup Checklist
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => setShowChecklistScreen(false)}
+                    className="text-xs font-medium text-[#2563EB] cursor-pointer"
+                  >
+                    Back
+                  </button>
+                </div>
+                <p className="text-xs text-[#475569]">
+                  {checklistReadyCount} of 4 checks ready. Fix any blocked item so hotspot devices
+                  stay connected.
+                </p>
+
+                {/* 1. Battery */}
+                <ChecklistCard
+                  title="1. Battery (Unrestricted)"
+                  ready={batteryExempt}
+                  detail={
+                    (batteryExempt
+                      ? 'Battery optimisation is set to Unrestricted for this app.'
+                      : "Open this app's battery settings and select Unrestricted.") +
+                    (isXiaomiDevice
+                      ? ' Xiaomi / Redmi / POCO: also enable Autostart and lock in Recents.'
+                      : '')
+                  }
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBatteryExempt(true);
+                      addLog('SVC', 'info', 'Opened battery settings — Unrestricted granted');
+                    }}
+                    className="h-8 w-full rounded-lg bg-[#2563EB] text-xs font-medium text-white hover:bg-[#1D4ED8] cursor-pointer"
+                  >
+                    {batteryExempt ? 'Review battery settings' : 'Open battery settings'}
+                  </button>
+                  {isXiaomiDevice && oemIntentResolves && (
+                    <button
+                      type="button"
+                      onClick={() => addLog('SVC', 'info', 'Opened Xiaomi Autostart settings')}
+                      className="h-8 w-full rounded-lg border border-[#CBD5E1] bg-white text-xs font-medium text-[#0F172A] hover:bg-[#F1F5F9] cursor-pointer"
+                    >
+                      Open device background settings
+                    </button>
+                  )}
+                </ChecklistCard>
+
+                {/* 2. Notifications */}
+                <ChecklistCard
+                  title="2. Notifications"
+                  ready={notifGranted}
+                  detail={
+                    notifGranted
+                      ? 'POST_NOTIFICATIONS is allowed — persistent status notification is active.'
+                      : 'Notifications are off. Android kills foreground proxy services when notifications are blocked.'
+                  }
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNotifGranted(true);
+                      addLog('SVC', 'info', 'POST_NOTIFICATIONS granted');
+                    }}
+                    className="h-8 w-full rounded-lg bg-[#2563EB] text-xs font-medium text-white hover:bg-[#1D4ED8] cursor-pointer"
+                  >
+                    {notifGranted ? 'Open notification settings' : 'Allow notifications'}
+                  </button>
+                </ChecklistCard>
+
+                {/* 3. Local network permissions (Android 14+) */}
+                <ChecklistCard
+                  title="3. Local network permissions"
+                  ready={localNetReady}
+                  detail={
+                    localNetBindError
+                      ? `Binding to 0.0.0.0 was blocked: ${localNetBindError}`
+                      : localNetGranted
+                        ? 'ACCESS_LOCAL_NETWORK, USE_LOOPBACK_INTERFACE, and NEARBY_WIFI_DEVICES are ready.'
+                        : 'Missing ACCESS_LOCAL_NETWORK / USE_LOOPBACK_INTERFACE / NEARBY_WIFI_DEVICES. Binding to 0.0.0.0 may be blocked.'
+                  }
+                >
+                  {!localNetReady && (
                     <button
                       type="button"
                       onClick={() => {
-                        setBatteryExempt(true);
-                        addLog('SVC', 'info', 'Battery optimization exemption requested');
+                        setLocalNetGranted(true);
+                        setLocalNetBindError(null);
+                        setSystemNotice(null);
+                        addLog('NET', 'info', 'Local network permissions granted');
                       }}
-                      className="mt-2.5 h-8 w-full rounded-lg border border-[#CBD5E1] text-xs font-medium text-[#0F172A] hover:bg-[#F1F5F9] cursor-pointer"
+                      className="h-8 w-full rounded-lg bg-[#2563EB] text-xs font-medium text-white hover:bg-[#1D4ED8] cursor-pointer"
                     >
-                      {batteryExempt
-                        ? 'Battery optimization unrestricted'
-                        : 'Disable battery optimization'}
+                      Grant local network permissions
                     </button>
-                  </div>
+                  )}
+                </ChecklistCard>
 
-                  {/* Proxy Details Block */}
-                  <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
-                    <h3 className="text-xs font-semibold text-[#0F172A]">Proxy Details</h3>
-                    <div className="mt-2 space-y-1 font-mono text-[11px] tabular-nums text-[#475569]">
-                      <div>
-                        HTTP: {primaryIp}:{httpSrv.port} · Auth:{' '}
-                        {httpSrv.authEnabled ? `ON (${httpSrv.username || 'unset'})` : 'OFF'}
-                      </div>
-                      <div>
-                        SOCKS: {primaryIp}:{socksSrv.port} · Auth:{' '}
-                        {socksSrv.authEnabled ? `ON (${socksSrv.username || 'unset'})` : 'OFF'}
-                      </div>
-                      <div>
-                        PAC: http://{primaryIp}:{pacSrv.port}/proxy.pac
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* IP Addresses Block */}
-                  <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
-                    <div className="flex items-center justify-between">
-                      <h3 className="text-xs font-semibold text-[#0F172A]">IP Addresses</h3>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          addLog('NET', 'info', `Refreshed ${activeIfaces.length} IPv4 interface(s)`)
-                        }
-                        className="inline-flex items-center gap-1 text-[11px] font-medium text-[#2563EB] cursor-pointer"
-                      >
-                        <RefreshCw className="h-3 w-3" aria-hidden="true" />
-                        <span>Refresh</span>
-                      </button>
-                    </div>
-                    {activeIfaces.length === 0 ? (
-                      <p className="mt-2 text-xs text-[#64748B]">
-                        No active non-loopback IPv4 addresses.
-                      </p>
-                    ) : (
-                      <div className="mt-2 divide-y divide-[#F1F5F9]">
-                        {activeIfaces.map((iface) => (
-                          <div
-                            key={iface.id}
-                            className="flex items-center justify-between py-1.5"
-                          >
-                            <div>
-                              <div className="font-mono text-xs tabular-nums text-[#0F172A]">
-                                {iface.ip}
-                              </div>
-                              <div className="text-[10px] text-[#64748B]">
-                                {iface.name} · {KIND_LABELS[iface.kind]}
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => handleCopy(`ip-${iface.id}`, iface.ip)}
-                              className="text-[11px] font-medium text-[#2563EB] cursor-pointer"
-                            >
-                              {copiedKey === `ip-${iface.id}` ? 'Copied' : 'Copy'}
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* PAC URLs Block */}
-                  <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
-                    <h3 className="text-xs font-semibold text-[#0F172A]">PAC URLs</h3>
-                    {activeIfaces.length === 0 ? (
-                      <p className="mt-2 text-xs text-[#64748B]">
-                        Enable Wi-Fi or Hotspot to generate PAC URLs.
-                      </p>
-                    ) : (
-                      <div className="mt-2 divide-y divide-[#F1F5F9]">
-                        {activeIfaces.map((iface) => {
-                          const url = `http://${iface.ip}:${pacSrv.port}/proxy.pac`;
-                          return (
-                            <div
-                              key={`pac-${iface.id}`}
-                              className="flex items-center justify-between gap-2 py-1.5"
-                            >
-                              <div className="min-w-0">
-                                <div className="truncate font-mono text-[11px] tabular-nums text-[#0F172A]">
-                                  {url}
-                                </div>
-                                <div className="text-[10px] text-[#64748B]">
-                                  {iface.name} · routes to HTTP :{httpSrv.port}
-                                </div>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => handleCopy(`pac-${iface.id}`, url)}
-                                className="text-[11px] font-medium text-[#2563EB] shrink-0 cursor-pointer"
-                              >
-                                {copiedKey === `pac-${iface.id}` ? 'Copied' : 'Copy'}
-                              </button>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Live Traffic & Sparkline */}
-                  <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
-                    <h3 className="text-xs font-semibold text-[#0F172A]">Live Traffic</h3>
-                    <div className="mt-2 space-y-1 font-mono text-[11px] tabular-nums">
-                      <div className="text-[#2563EB]">
-                        Sent cur {formatBytes(currentSample.sentBps)}/s · max {formatBytes(maxSent)}/s · total {formatBytes(totalSent)}
-                      </div>
-                      <div className="text-[#0F766E]">
-                        Recv cur {formatBytes(currentSample.recvBps)}/s · max {formatBytes(maxRecv)}/s · total {formatBytes(totalRecv)}
-                      </div>
-                    </div>
-                    <div className="mt-2.5">
-                      <SparklineSvg samples={samples} />
-                    </div>
-                    <div className="mt-2.5 border-t border-[#F1F5F9] pt-2 text-[11px] font-mono tabular-nums text-[#475569]">
-                      Connections · Active: {activeConns} · Recent: {recentConns}
-                    </div>
-                  </div>
-
-                  {/* Session Log */}
-                  <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
-                    <div className="flex items-center justify-between">
-                      <h3 className="text-xs font-semibold text-[#0F172A]">Session Log</h3>
-                      <div className="flex items-center gap-3">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleCopy(
-                              'session-log',
-                              logs
-                                .map((l) => `[${l.timestamp}] [${l.tag}/${l.level}] ${l.message}`)
-                                .join('\n')
-                            )
-                          }
-                          className="text-[11px] font-medium text-[#2563EB] cursor-pointer"
-                        >
-                          {copiedKey === 'session-log' ? 'Copied' : 'Copy'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setLogs([])}
-                          className="inline-flex items-center gap-1 text-[11px] font-medium text-[#64748B] hover:text-[#B91C1C] cursor-pointer"
-                        >
-                          <Trash2 className="h-3 w-3" aria-hidden="true" />
-                          <span>Clear</span>
-                        </button>
-                      </div>
-                    </div>
-                    <div className="phone-scroll mt-2 max-h-36 overflow-y-auto rounded-lg bg-[#F1F5F9] p-2 font-mono text-[10px] leading-relaxed">
-                      {logs.length === 0 ? (
-                        <div className="text-[#64748B]">Log cleared.</div>
-                      ) : (
-                        logs.map((entry) => (
-                          <div
-                            key={entry.id}
-                            className={
-                              entry.level === 'error'
-                                ? 'text-[#B91C1C]'
-                                : entry.level === 'warn'
-                                  ? 'text-[#B45309]'
-                                  : 'text-[#334155]'
-                            }
-                          >
-                            [{entry.timestamp}] [{entry.tag}] {entry.message}
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  </div>
-                </>
-              ) : (
-                /* Client Tab: Upstream Proxy Test Client */
-                <div className="space-y-3">
-                  <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
-                    <h3 className="text-sm font-semibold text-[#0F172A]">
-                      Upstream Proxy Test Client
-                    </h3>
-                    <p className="mt-1 text-[11px] text-[#64748B]">
-                      Opens a socket through the upstream HTTP or SOCKS proxy and reports status,
-                      latency, and exit IP.
-                    </p>
-
-                    <div className="mt-3 grid grid-cols-3 gap-1 rounded-lg bg-[#F1F5F9] p-1">
-                      {(['HTTP', 'SOCKS5', 'SOCKS4'] as const).map((type) => (
-                        <button
-                          key={type}
-                          type="button"
-                          onClick={() => {
-                            setUpstreamType(type);
-                            setUpstreamPort(
-                              type === 'HTTP' ? String(config.httpPort) : String(config.socksPort)
-                            );
-                          }}
-                          className={`rounded-md py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                            upstreamType === type
-                              ? 'bg-white text-[#2563EB] shadow-sm'
-                              : 'text-[#475569]'
-                          }`}
-                        >
-                          {type}
-                        </button>
-                      ))}
-                    </div>
-
-                    <div className="mt-3 grid grid-cols-3 gap-2">
-                      <label className="col-span-2 flex flex-col gap-1">
-                        <span className="text-[11px] text-[#475569]">Proxy Host / IP</span>
-                        <input
-                          type="text"
-                          value={upstreamHost}
-                          onChange={(e) => setUpstreamHost(e.target.value)}
-                          className="h-8 rounded-md border border-[#CBD5E1] px-2 font-mono text-xs text-[#0F172A]"
-                        />
-                      </label>
-                      <label className="flex flex-col gap-1">
-                        <span className="text-[11px] text-[#475569]">Port</span>
-                        <input
-                          type="number"
-                          value={upstreamPort}
-                          onChange={(e) => setUpstreamPort(e.target.value)}
-                          className="h-8 rounded-md border border-[#CBD5E1] px-2 font-mono text-xs tabular-nums text-[#0F172A]"
-                        />
-                      </label>
-                    </div>
-
-                    <div className="mt-2.5 grid grid-cols-2 gap-2">
-                      <label className="flex flex-col gap-1">
-                        <span className="text-[11px] text-[#475569]">Username (opt)</span>
-                        <input
-                          type="text"
-                          value={upstreamUser}
-                          onChange={(e) => setUpstreamUser(e.target.value)}
-                          className="h-8 rounded-md border border-[#CBD5E1] px-2 text-xs text-[#0F172A]"
-                        />
-                      </label>
-                      <label className="flex flex-col gap-1">
-                        <span className="text-[11px] text-[#475569]">Password (opt)</span>
-                        <input
-                          type="password"
-                          value={upstreamPass}
-                          onChange={(e) => setUpstreamPass(e.target.value)}
-                          className="h-8 rounded-md border border-[#CBD5E1] px-2 text-xs text-[#0F172A]"
-                        />
-                      </label>
-                    </div>
-
-                    <label className="mt-2.5 flex flex-col gap-1">
-                      <span className="text-[11px] text-[#475569]">Target Test URL</span>
-                      <input
-                        type="text"
-                        value={targetUrl}
-                        onChange={(e) => setTargetUrl(e.target.value)}
-                        className="h-8 rounded-md border border-[#CBD5E1] px-2 font-mono text-xs text-[#0F172A]"
-                      />
-                    </label>
-
+                {/* 4. VPN LAN access */}
+                <ChecklistCard
+                  title="4. VPN LAN / local network access"
+                  ready={vpnLanConfirmed}
+                  detail={`${
+                    hasVpn ? 'Active VPN detected. ' : 'No active VPN detected. '
+                  }Your VPN app must allow local network / LAN traffic, otherwise devices on the hotspot cannot reach the phone at all.`}
+                >
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <span className="text-[11px] text-[#0F172A]">
+                      I allowed LAN traffic in my VPN app
+                    </span>
                     <button
                       type="button"
-                      onClick={runSimulatedTest}
-                      disabled={testing}
-                      className="mt-3.5 h-9 w-full rounded-lg bg-[#2563EB] text-xs font-medium text-white transition-colors hover:bg-[#1D4ED8] disabled:opacity-60 cursor-pointer"
+                      role="switch"
+                      aria-checked={vpnLanConfirmed}
+                      onClick={() => setVpnLanConfirmed((v) => !v)}
+                      className={`relative h-5 w-9 rounded-full transition-colors cursor-pointer shrink-0 ${
+                        vpnLanConfirmed ? 'bg-[#15803D]' : 'bg-[#CBD5E1]'
+                      }`}
                     >
-                      {testing ? 'Testing socket...' : 'Test Upstream Proxy'}
+                      <span
+                        className={`absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white transition-transform ${
+                          vpnLanConfirmed ? 'translate-x-4' : 'translate-x-0'
+                        }`}
+                      />
                     </button>
                   </div>
+                </ChecklistCard>
+              </div>
+            ) : showOemScreen ? (
+              /* First-run OEM Killer Setup Screen */
+              <div className="phone-scroll max-h-[736px] overflow-y-auto p-4 space-y-3">
+                <h2 className="font-display text-lg font-semibold text-[#0F172A]">
+                  Keep Proxy Alive in Background
+                </h2>
+                <p className="text-xs leading-relaxed text-[#475569]">
+                  Detected device: Xiaomi / Redmi / POCO (HyperOS / MIUI). Enable Autostart and set
+                  battery saver to No restrictions so Android does not kill the proxy.
+                </p>
 
-                  <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
-                    <div className="flex items-center justify-between">
-                      <h3 className="text-xs font-semibold text-[#0F172A]">
-                        {testResult
-                          ? testResult.success
-                            ? `Success · ${testResult.latencyMs} ms`
-                            : `Failed · ${testResult.latencyMs} ms`
-                          : 'Test Result'}
-                      </h3>
-                      {testResult && (
-                        <span className="text-[10px] text-[#64748B] tabular-nums">
-                          {testResult.testedAt}
-                        </span>
-                      )}
-                    </div>
-                    {testResult ? (
-                      <pre className="mt-2 whitespace-pre-wrap rounded-lg bg-[#F1F5F9] p-2.5 font-mono text-[11px] leading-relaxed text-[#334155]">
-                        {testResult.statusLine}
-                        {testResult.error ? `\nError: ${testResult.error}` : ''}
-                        {testResult.headersPreview ? `\n\n${testResult.headersPreview}` : ''}
-                      </pre>
-                    ) : (
-                      <p className="mt-2 text-xs text-[#64748B]">
-                        Run a simulated connectivity test matching UpstreamProxyTester.kt.
-                      </p>
-                    )}
+                {oemIntentResolves && (
+                  <button
+                    type="button"
+                    onClick={() => addLog('SVC', 'info', 'Opened OEM Autostart settings intent')}
+                    className="h-9 w-full rounded-lg bg-[#2563EB] text-xs font-medium text-white hover:bg-[#1D4ED8] cursor-pointer"
+                  >
+                    Open device background settings
+                  </button>
+                )}
+
+                <OemCard
+                  title="1. Xiaomi / Redmi / POCO (HyperOS & MIUI)"
+                  steps="Settings → Apps → Background autostart → ON. Then Manage apps → Battery saver → No restrictions. Lock app in Recents."
+                />
+                <OemCard
+                  title="2. Samsung (One UI)"
+                  steps="Settings → Apps → Battery → Unrestricted. Add to Device care → Never auto sleeping apps."
+                />
+                <OemCard
+                  title="3. Huawei (EMUI)"
+                  steps="Settings → Battery → App launch → disable Manage automatically; turn ON Auto-launch, Secondary launch, and Run in background."
+                />
+                <OemCard
+                  title="4. Oppo (ColorOS)"
+                  steps="Settings → Apps → App management → Battery usage → enable Allow background activity and Allow auto-launch."
+                />
+                <OemCard
+                  title="5. Vivo (Funtouch / OriginOS)"
+                  steps="Settings → Battery → Background power consumption → Unrestricted. Enable Autostart in iManager."
+                />
+
+                <button
+                  type="button"
+                  onClick={() => setShowOemScreen(false)}
+                  className="h-9 w-full rounded-lg border border-[#CBD5E1] bg-white text-xs font-medium text-[#0F172A] hover:bg-[#F1F5F9] cursor-pointer"
+                >
+                  Continue to app
+                </button>
+              </div>
+            ) : (
+              <>
+                {/* MaterialToolbar */}
+                <div className="bg-white px-4 pt-2 pb-1">
+                  <div className="flex items-center justify-between">
+                    <span className="font-display text-lg font-semibold text-[#0F172A]">
+                      {config.appName || 'ProxyRelay'}
+                    </span>
+                    <span className="text-[11px] text-[#64748B]">
+                      {anyRunning ? 'Active' : 'Stopped'}
+                    </span>
                   </div>
                 </div>
-              )}
-            </div>
 
-            {/* Android Gesture Bar */}
+                {/* Server | Client Tabs */}
+                <div className="grid grid-cols-2 border-b border-[#E2E8F0] bg-white">
+                  <button
+                    type="button"
+                    onClick={() => setPhoneTab('server')}
+                    className={`relative py-2.5 text-sm font-medium transition-colors cursor-pointer ${
+                      phoneTab === 'server' ? 'text-[#2563EB]' : 'text-[#475569]'
+                    }`}
+                  >
+                    Server
+                    {phoneTab === 'server' && (
+                      <span className="absolute right-8 bottom-0 left-8 h-[2.5px] rounded-t bg-[#2563EB]" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPhoneTab('client')}
+                    className={`relative py-2.5 text-sm font-medium transition-colors cursor-pointer ${
+                      phoneTab === 'client' ? 'text-[#2563EB]' : 'text-[#475569]'
+                    }`}
+                  >
+                    Client
+                    {phoneTab === 'client' && (
+                      <span className="absolute right-8 bottom-0 left-8 h-[2.5px] rounded-t bg-[#2563EB]" />
+                    )}
+                  </button>
+                </div>
+
+                {/* Fragment Scroll Body */}
+                <div className="phone-scroll max-h-[680px] overflow-y-auto p-3.5 space-y-3">
+                  {phoneTab === 'server' ? (
+                    <>
+                      {/* Setup Checklist Quick Entry */}
+                      <div className="flex items-center justify-between gap-2 rounded-xl border border-[#E2E8F0] bg-white p-3">
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-[#0F172A]">Setup Checklist</div>
+                          <div
+                            className={`text-[11px] font-medium ${
+                              checklistReadyCount === 4 ? 'text-[#15803D]' : 'text-[#B91C1C]'
+                            }`}
+                          >
+                            {checklistReadyCount}/4 checks ready
+                            {checklistReadyCount < 4 ? ' · tap to fix' : ''}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowChecklistScreen(true)}
+                          className="h-8 rounded-lg border border-[#CBD5E1] px-2.5 text-xs font-medium text-[#0F172A] hover:bg-[#F1F5F9] cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          Open
+                        </button>
+                      </div>
+
+                      {/* Honest System Kill / Restart / Real Bind Error Notice Banner */}
+                      {systemNotice && (
+                        <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-3.5">
+                          <div className="text-xs font-medium text-[#B45309]">{systemNotice}</div>
+                          {needsRestart && (
+                            <button
+                              type="button"
+                              onClick={simulateStickyRestart}
+                              className="mt-2 text-xs font-medium text-[#2563EB] cursor-pointer"
+                            >
+                              Restart saved servers
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Conditional Battery Optimisation Card */}
+                      {!batteryExempt && (
+                        <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-3.5">
+                          <div className="text-xs font-semibold text-[#0F172A]">
+                            Battery optimisation is active
+                          </div>
+                          <p className="mt-1 text-[11px] leading-relaxed text-[#475569]">
+                            Android Doze can suspend sockets when the screen turns off. Exempt{' '}
+                            {config.appName || 'ProxyRelay'} so connections stay alive.
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBatteryExempt(true);
+                              addLog('SVC', 'info', 'Battery optimisation exemption granted');
+                            }}
+                            className="mt-2.5 h-8 w-full rounded-lg bg-[#2563EB] text-xs font-medium text-white hover:bg-[#1D4ED8] cursor-pointer"
+                          >
+                            Disable battery optimisation
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Server Cards */}
+                      <ServerCard
+                        title="HTTP / HTTPS Proxy"
+                        endpoint={`0.0.0.0:${httpSrv.port}`}
+                        state={httpSrv}
+                        showAuth
+                        onToggle={(checked) => validateAndToggle('HTTP', checked)}
+                        onPortChange={(port) => setHttpSrv((s) => ({ ...s, port, error: null }))}
+                        onAuthToggle={(authEnabled) =>
+                          setHttpSrv((s) => ({ ...s, authEnabled, error: null }))
+                        }
+                        onUserChange={(username) => setHttpSrv((s) => ({ ...s, username }))}
+                        onPassChange={(password) => setHttpSrv((s) => ({ ...s, password }))}
+                      />
+
+                      <ServerCard
+                        title="SOCKS5 / SOCKS4 Proxy"
+                        endpoint={`0.0.0.0:${socksSrv.port}`}
+                        state={socksSrv}
+                        showAuth
+                        onToggle={(checked) => validateAndToggle('SOCKS', checked)}
+                        onPortChange={(port) => setSocksSrv((s) => ({ ...s, port, error: null }))}
+                        onAuthToggle={(authEnabled) =>
+                          setSocksSrv((s) => ({ ...s, authEnabled, error: null }))
+                        }
+                        onUserChange={(username) => setSocksSrv((s) => ({ ...s, username }))}
+                        onPassChange={(password) => setSocksSrv((s) => ({ ...s, password }))}
+                      />
+
+                      <ServerCard
+                        title="PAC Auto-Config Server"
+                        endpoint={`0.0.0.0:${pacSrv.port}/proxy.pac`}
+                        state={pacSrv}
+                        showAuth={false}
+                        onToggle={(checked) => validateAndToggle('PAC', checked)}
+                        onPortChange={(port) => setPacSrv((s) => ({ ...s, port, error: null }))}
+                      />
+
+                      {/* Background Reliability Card */}
+                      <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5 space-y-2.5">
+                        <div className="text-[11px] font-mono text-[#475569]">
+                          PARTIAL_WAKE_LOCK: {anyRunning ? 'Held' : 'Released'}
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs text-[#0F172A]">
+                            Restart servers on device boot
+                          </span>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={startOnBoot}
+                            onClick={() => {
+                              setStartOnBoot((v) => !v);
+                              addLog(
+                                'SVC',
+                                'info',
+                                `Start on boot ${startOnBoot ? 'disabled' : 'enabled'}`
+                              );
+                            }}
+                            className={`relative h-5 w-9 rounded-full transition-colors cursor-pointer shrink-0 ${
+                              startOnBoot ? 'bg-[#2563EB]' : 'bg-[#CBD5E1]'
+                            }`}
+                          >
+                            <span
+                              className={`absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white transition-transform ${
+                                startOnBoot ? 'translate-x-4' : 'translate-x-0'
+                              }`}
+                            />
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowOemScreen(true)}
+                          className="h-8 w-full rounded-lg border border-[#CBD5E1] text-xs font-medium text-[#0F172A] hover:bg-[#F1F5F9] cursor-pointer"
+                        >
+                          Background &amp; Autostart guide
+                        </button>
+                      </div>
+
+                      {/* Proxy Details */}
+                      <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
+                        <h3 className="text-xs font-semibold text-[#0F172A]">Proxy Details</h3>
+                        <div className="mt-2 space-y-1 font-mono text-[11px] tabular-nums text-[#475569]">
+                          <div>
+                            HTTP: {primaryIp}:{httpSrv.port} · Auth:{' '}
+                            {httpSrv.authEnabled ? `ON (${httpSrv.username || 'unset'})` : 'OFF'}
+                          </div>
+                          <div>
+                            SOCKS: {primaryIp}:{socksSrv.port} · Auth:{' '}
+                            {socksSrv.authEnabled ? `ON (${socksSrv.username || 'unset'})` : 'OFF'}
+                          </div>
+                          <div>
+                            PAC: http://{primaryIp}:{pacSrv.port}/proxy.pac
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* IP Addresses */}
+                      <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
+                        <div className="flex items-center justify-between">
+                          <h3 className="text-xs font-semibold text-[#0F172A]">IP Addresses</h3>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              addLog('NET', 'info', `Refreshed ${activeIfaces.length} IPv4 interface(s)`)
+                            }
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-[#2563EB] cursor-pointer"
+                          >
+                            <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                            <span>Refresh</span>
+                          </button>
+                        </div>
+                        {activeIfaces.length === 0 ? (
+                          <p className="mt-2 text-xs text-[#64748B]">
+                            No active non-loopback IPv4 addresses.
+                          </p>
+                        ) : (
+                          <div className="mt-2 divide-y divide-[#F1F5F9]">
+                            {activeIfaces.map((iface) => (
+                              <div key={iface.id} className="flex items-center justify-between py-1.5">
+                                <div>
+                                  <div className="font-mono text-xs tabular-nums text-[#0F172A]">
+                                    {iface.ip}
+                                  </div>
+                                  <div className="text-[10px] text-[#64748B]">
+                                    {iface.name} · {KIND_LABELS[iface.kind]}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopy(`ip-${iface.id}`, iface.ip)}
+                                  className="text-[11px] font-medium text-[#2563EB] cursor-pointer"
+                                >
+                                  {copiedKey === `ip-${iface.id}` ? 'Copied' : 'Copy'}
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Client Setup: Automatic (PAC + QR + /setup) vs Manual (IP & Port) */}
+                      <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
+                        <h3 className="text-xs font-semibold text-[#0F172A]">Client Setup</h3>
+
+                        <div className="mt-2.5 grid grid-cols-2 gap-1 rounded-lg bg-[#F1F5F9] p-1">
+                          {(['automatic', 'manual'] as const).map((mode) => (
+                            <button
+                              key={mode}
+                              type="button"
+                              onClick={() => setSetupMode(mode)}
+                              className={`rounded-md py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                                setupMode === mode
+                                  ? 'bg-white text-[#2563EB] shadow-sm'
+                                  : 'text-[#475569]'
+                              }`}
+                            >
+                              {mode === 'automatic' ? 'Automatic' : 'Manual'}
+                            </button>
+                          ))}
+                        </div>
+
+                        {setupMode === 'automatic' ? (
+                          <div className="mt-2.5 space-y-2.5">
+                            <p className="text-[11px] leading-relaxed text-[#475569]">
+                              On Windows: Settings, Network &amp; Internet, Proxy, Use setup script.
+                            </p>
+
+                            {activeIfaces.length === 0 ? (
+                              <p className="text-xs text-[#64748B]">
+                                Enable Wi-Fi or Hotspot to generate PAC URLs.
+                              </p>
+                            ) : (
+                              <div className="divide-y divide-[#F1F5F9]">
+                                {activeIfaces.map((iface) => {
+                                  const url = `http://${iface.ip}:${pacSrv.port}/proxy.pac`;
+                                  return (
+                                    <div
+                                      key={`pac-${iface.id}`}
+                                      className="flex items-center justify-between gap-2 py-1.5"
+                                    >
+                                      <div className="min-w-0">
+                                        <div className="truncate font-mono text-[11px] tabular-nums text-[#0F172A]">
+                                          {url}
+                                        </div>
+                                        <div className="text-[10px] text-[#64748B]">
+                                          {iface.name} · routes to HTTP :{httpSrv.port}
+                                        </div>
+                                      </div>
+                                      <div className="flex items-center gap-2 shrink-0">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleCopy(`pac-${iface.id}`, url)}
+                                          className="text-[11px] font-medium text-[#2563EB] cursor-pointer"
+                                        >
+                                          {copiedKey === `pac-${iface.id}` ? 'Copied' : 'Copy'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            openQrModal(
+                                              'PAC Auto-Config QR',
+                                              url,
+                                              'On Windows: Settings, Network & Internet, Proxy, Use setup script.'
+                                            )
+                                          }
+                                          aria-label={`Show QR code for ${url}`}
+                                          className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[#0F172A] hover:text-[#2563EB] cursor-pointer"
+                                        >
+                                          <QrCode className="h-3.5 w-3.5" aria-hidden="true" />
+                                          <span>QR</span>
+                                        </button>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            <div className="border-t border-[#F1F5F9] pt-2.5">
+                              <div className="text-[10px] text-[#64748B]">
+                                Or open the browser setup page on another device:
+                              </div>
+                              <div className="mt-1 flex items-center justify-between gap-2">
+                                <span className="min-w-0 truncate font-mono text-[11px] tabular-nums text-[#0F172A]">
+                                  http://{primaryIp}:{pacSrv.port}/setup
+                                </span>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleCopy(
+                                        'setup-page-url',
+                                        `http://${primaryIp}:${pacSrv.port}/setup`
+                                      )
+                                    }
+                                    className="text-[11px] font-medium text-[#2563EB] cursor-pointer"
+                                  >
+                                    {copiedKey === 'setup-page-url' ? 'Copied' : 'Copy'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      openQrModal(
+                                        'Setup Page QR',
+                                        `http://${primaryIp}:${pacSrv.port}/setup`,
+                                        'Scan on another device to open both Automatic and Manual setup options.'
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[#0F172A] hover:text-[#2563EB] cursor-pointer"
+                                  >
+                                    <QrCode className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>QR</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowSetupPagePreview(true)}
+                                    className="text-[11px] font-medium text-[#475569] hover:text-[#0F172A] cursor-pointer"
+                                  >
+                                    Preview
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="mt-2.5 space-y-2">
+                            <p className="text-[11px] leading-relaxed text-[#475569]">
+                              Type the IP and port into your other device&rsquo;s manual proxy settings.
+                            </p>
+                            {activeIfaces.length === 0 ? (
+                              <p className="text-xs text-[#64748B]">
+                                Enable Wi-Fi or Hotspot to see manual proxy addresses.
+                              </p>
+                            ) : (
+                              <div className="divide-y divide-[#F1F5F9]">
+                                {activeIfaces.map((iface) => {
+                                  const endpoint = `${iface.ip}:${httpSrv.port}`;
+                                  return (
+                                    <div
+                                      key={`manual-${iface.id}`}
+                                      className="flex items-center justify-between gap-2 py-1.5"
+                                    >
+                                      <div className="min-w-0">
+                                        <div className="font-mono text-xs tabular-nums text-[#0F172A]">
+                                          {endpoint}
+                                        </div>
+                                        <div className="text-[10px] font-mono tabular-nums text-[#64748B]">
+                                          {iface.name} · IP {iface.ip} · HTTP {httpSrv.port} · SOCKS {socksSrv.port}
+                                        </div>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleCopy(`manual-${iface.id}`, endpoint)}
+                                        className="text-[11px] font-medium text-[#2563EB] shrink-0 cursor-pointer"
+                                      >
+                                        {copiedKey === `manual-${iface.id}` ? 'Copied' : 'Copy'}
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Live Traffic & Sparkline */}
+                      <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
+                        <h3 className="text-xs font-semibold text-[#0F172A]">Live Traffic</h3>
+                        <div className="mt-2 space-y-1 font-mono text-[11px] tabular-nums">
+                          <div className="text-[#2563EB]">
+                            Sent cur {formatBytes(currentSample.sentBps)}/s · max {formatBytes(maxSent)}/s · total {formatBytes(totalSent)}
+                          </div>
+                          <div className="text-[#0F766E]">
+                            Recv cur {formatBytes(currentSample.recvBps)}/s · max {formatBytes(maxRecv)}/s · total {formatBytes(totalRecv)}
+                          </div>
+                        </div>
+                        <div className="mt-2.5">
+                          <SparklineSvg samples={samples} />
+                        </div>
+                        <div className="mt-2.5 border-t border-[#F1F5F9] pt-2 text-[11px] font-mono tabular-nums text-[#475569]">
+                          Connections · Active: {activeConns} · Recent: {recentConns}
+                        </div>
+                      </div>
+
+                      {/* Session Log */}
+                      <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
+                        <div className="flex items-center justify-between">
+                          <h3 className="text-xs font-semibold text-[#0F172A]">Session Log</h3>
+                          <div className="flex items-center gap-3">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleCopy(
+                                  'session-log',
+                                  logs
+                                    .map((l) => `[${l.timestamp}] [${l.tag}/${l.level}] ${l.message}`)
+                                    .join('\n')
+                                )
+                              }
+                              className="text-[11px] font-medium text-[#2563EB] cursor-pointer"
+                            >
+                              {copiedKey === 'session-log' ? 'Copied' : 'Copy'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setLogs([])}
+                              className="inline-flex items-center gap-1 text-[11px] font-medium text-[#64748B] hover:text-[#B91C1C] cursor-pointer"
+                            >
+                              <Trash2 className="h-3 w-3" aria-hidden="true" />
+                              <span>Clear</span>
+                            </button>
+                          </div>
+                        </div>
+                        <div className="phone-scroll mt-2 max-h-36 overflow-y-auto rounded-lg bg-[#F1F5F9] p-2 font-mono text-[10px] leading-relaxed">
+                          {logs.length === 0 ? (
+                            <div className="text-[#64748B]">Log cleared.</div>
+                          ) : (
+                            logs.map((entry) => (
+                              <div
+                                key={entry.id}
+                                className={
+                                  entry.level === 'error'
+                                    ? 'text-[#B91C1C]'
+                                    : entry.level === 'warn'
+                                      ? 'text-[#B45309]'
+                                      : 'text-[#334155]'
+                                }
+                              >
+                                [{entry.timestamp}] [{entry.tag}] {entry.message}
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    /* Client Tab */
+                    <div className="space-y-3">
+                      <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
+                        <h3 className="text-sm font-semibold text-[#0F172A]">
+                          Upstream Proxy Test Client
+                        </h3>
+                        <p className="mt-1 text-[11px] text-[#64748B]">
+                          Opens a socket through the upstream HTTP or SOCKS proxy and reports status,
+                          latency, and exit IP.
+                        </p>
+
+                        <div className="mt-3 grid grid-cols-3 gap-1 rounded-lg bg-[#F1F5F9] p-1">
+                          {(['HTTP', 'SOCKS5', 'SOCKS4'] as const).map((type) => (
+                            <button
+                              key={type}
+                              type="button"
+                              onClick={() => {
+                                setUpstreamType(type);
+                                setUpstreamPort(
+                                  type === 'HTTP' ? String(config.httpPort) : String(config.socksPort)
+                                );
+                              }}
+                              className={`rounded-md py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                                upstreamType === type
+                                  ? 'bg-white text-[#2563EB] shadow-sm'
+                                  : 'text-[#475569]'
+                              }`}
+                            >
+                              {type}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="mt-3 grid grid-cols-3 gap-2">
+                          <label className="col-span-2 flex flex-col gap-1">
+                            <span className="text-[11px] text-[#475569]">Proxy Host / IP</span>
+                            <input
+                              type="text"
+                              value={upstreamHost}
+                              onChange={(e) => setUpstreamHost(e.target.value)}
+                              className="h-8 rounded-md border border-[#CBD5E1] px-2 font-mono text-xs text-[#0F172A]"
+                            />
+                          </label>
+                          <label className="flex flex-col gap-1">
+                            <span className="text-[11px] text-[#475569]">Port</span>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              pattern="[0-9]*"
+                              maxLength={5}
+                              dir="ltr"
+                              value={upstreamPort}
+                              onChange={(e) => setUpstreamPort(sanitizeDigitsOnly(e.target.value))}
+                              className="h-8 rounded-md border border-[#CBD5E1] px-2 font-mono text-xs tabular-nums text-[#0F172A]"
+                            />
+                          </label>
+                        </div>
+
+                        <div className="mt-2.5 grid grid-cols-2 gap-2">
+                          <label className="flex flex-col gap-1">
+                            <span className="text-[11px] text-[#475569]">Username (opt)</span>
+                            <input
+                              type="text"
+                              value={upstreamUser}
+                              onChange={(e) => setUpstreamUser(e.target.value)}
+                              className="h-8 rounded-md border border-[#CBD5E1] px-2 text-xs text-[#0F172A]"
+                            />
+                          </label>
+                          <label className="flex flex-col gap-1">
+                            <span className="text-[11px] text-[#475569]">Password (opt)</span>
+                            <input
+                              type="password"
+                              value={upstreamPass}
+                              onChange={(e) => setUpstreamPass(e.target.value)}
+                              className="h-8 rounded-md border border-[#CBD5E1] px-2 text-xs text-[#0F172A]"
+                            />
+                          </label>
+                        </div>
+
+                        <label className="mt-2.5 flex flex-col gap-1">
+                          <span className="text-[11px] text-[#475569]">Target Test URL</span>
+                          <input
+                            type="text"
+                            value={targetUrl}
+                            onChange={(e) => setTargetUrl(e.target.value)}
+                            className="h-8 rounded-md border border-[#CBD5E1] px-2 font-mono text-xs text-[#0F172A]"
+                          />
+                        </label>
+
+                        <button
+                          type="button"
+                          onClick={runSimulatedTest}
+                          disabled={testing}
+                          className="mt-3.5 h-9 w-full rounded-lg bg-[#2563EB] text-xs font-medium text-white transition-colors hover:bg-[#1D4ED8] disabled:opacity-60 cursor-pointer"
+                        >
+                          {testing ? 'Testing socket...' : 'Test Upstream Proxy'}
+                        </button>
+                      </div>
+
+                      <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
+                        <div className="flex items-center justify-between">
+                          <h3 className="text-xs font-semibold text-[#0F172A]">
+                            {testResult
+                              ? testResult.success
+                                ? `Success · ${testResult.latencyMs} ms`
+                                : `Failed · ${testResult.latencyMs} ms`
+                              : 'Test Result'}
+                          </h3>
+                          {testResult && (
+                            <span className="text-[10px] text-[#64748B] tabular-nums">
+                              {testResult.testedAt}
+                            </span>
+                          )}
+                        </div>
+                        {testResult ? (
+                          <pre className="mt-2 whitespace-pre-wrap rounded-lg bg-[#F1F5F9] p-2.5 font-mono text-[11px] leading-relaxed text-[#334155]">
+                            {testResult.statusLine}
+                            {testResult.error ? `\nError: ${testResult.error}` : ''}
+                            {testResult.headersPreview ? `\n\n${testResult.headersPreview}` : ''}
+                          </pre>
+                        ) : (
+                          <p className="mt-2 text-xs text-[#64748B]">
+                            Run a simulated connectivity test matching UpstreamProxyTester.kt.
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+
+            {/* Gesture Bar */}
             <div className="flex justify-center bg-white py-2">
               <span className="h-1 w-24 rounded-full bg-[#CBD5E1]" aria-hidden="true" />
             </div>
           </div>
         </div>
       </div>
+
+      {/* QR Code Modal Dialog */}
+      {qrModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={qrModal.title}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+          onClick={() => setQrModal(null)}
+        >
+          <div
+            className="w-full max-w-xs rounded-2xl border border-[#E2E8F0] bg-white p-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-[#0F172A]">{qrModal.title}</h3>
+              <button
+                type="button"
+                onClick={() => setQrModal(null)}
+                aria-label="Close QR dialog"
+                className="rounded-md p-1 text-[#64748B] hover:bg-[#F1F5F9] hover:text-[#0F172A] cursor-pointer"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+            <div className="mt-4 flex justify-center rounded-xl border border-[#E2E8F0] bg-white p-3">
+              <img src={qrModal.dataUrl} alt={`QR code for ${qrModal.url}`} className="h-48 w-48" />
+            </div>
+            <div className="mt-3 break-all rounded-lg bg-[#F1F5F9] px-3 py-2 text-center font-mono text-xs tabular-nums text-[#0F172A]">
+              {qrModal.url}
+            </div>
+            <p className="mt-2.5 text-center text-xs leading-relaxed text-[#475569]">
+              {qrModal.hint}
+            </p>
+            <div className="mt-4 flex gap-2">
+              <button
+                type="button"
+                onClick={() => handleCopy('qr-modal-url', qrModal.url)}
+                className="h-9 flex-1 rounded-lg border border-[#CBD5E1] text-xs font-medium text-[#0F172A] hover:bg-[#F1F5F9] cursor-pointer"
+              >
+                {copiedKey === 'qr-modal-url' ? 'Copied' : 'Copy URL'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setQrModal(null)}
+                className="h-9 flex-1 rounded-lg bg-[#2563EB] text-xs font-medium text-white hover:bg-[#1D4ED8] cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ToggleRow({
+  label,
+  hint,
+  checked,
+  onToggle,
+}: {
+  label: string;
+  hint: string;
+  checked: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <div className="flex min-h-[44px] items-center justify-between gap-3 py-2">
+      <div>
+        <div className="text-xs font-medium text-[#0F172A]">{label}</div>
+        <div className="text-[11px] text-[#64748B]">{hint}</div>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        onClick={onToggle}
+        className={`relative h-5 w-9 rounded-full transition-colors cursor-pointer shrink-0 ${
+          checked ? 'bg-[#2563EB]' : 'bg-[#CBD5E1]'
+        }`}
+      >
+        <span
+          className={`absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white transition-transform ${
+            checked ? 'translate-x-4' : 'translate-x-0'
+          }`}
+        />
+      </button>
+    </div>
+  );
+}
+
+function ChecklistCard({
+  title,
+  ready,
+  detail,
+  children,
+}: {
+  title: string;
+  ready: boolean;
+  detail: string;
+  children?: React.ReactNode;
+}) {
+  return (
+    <div
+      className={`rounded-xl border p-3.5 space-y-2 ${
+        ready ? 'border-[#BBF7D0] bg-[#F0FDF4]' : 'border-[#FECACA] bg-[#FEF2F2]'
+      }`}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="text-xs font-semibold text-[#0F172A]">{title}</div>
+        <span
+          className={`text-[11px] font-semibold whitespace-nowrap shrink-0 ${
+            ready ? 'text-[#15803D]' : 'text-[#B91C1C]'
+          }`}
+        >
+          {ready ? 'Ready' : 'Blocked'}
+        </span>
+      </div>
+      <p className="text-[11px] leading-relaxed text-[#334155] break-words">{detail}</p>
+      {children && <div className="space-y-1.5 pt-0.5">{children}</div>}
+    </div>
+  );
+}
+
+function OemCard({ title, steps }: { title: string; steps: string }) {
+  return (
+    <div className="rounded-xl border border-[#E2E8F0] bg-white p-3">
+      <div className="text-xs font-semibold text-[#0F172A]">{title}</div>
+      <p className="mt-1 text-[11px] leading-relaxed text-[#475569]">{steps}</p>
     </div>
   );
 }
@@ -1011,11 +1790,13 @@ function ServerCard({
       <label className="mt-2.5 flex flex-col gap-1">
         <span className="text-[11px] text-[#475569]">Port</span>
         <input
-          type="number"
-          min={1}
-          max={65535}
+          type="text"
+          inputMode="numeric"
+          pattern="[0-9]*"
+          maxLength={5}
+          dir="ltr"
           value={state.port}
-          onChange={(e) => onPortChange(e.target.value)}
+          onChange={(e) => onPortChange(sanitizeDigitsOnly(e.target.value))}
           className={`h-8 rounded-md border px-2 font-mono text-xs tabular-nums text-[#0F172A] ${
             state.error ? 'border-[#B91C1C]' : 'border-[#CBD5E1]'
           }`}
