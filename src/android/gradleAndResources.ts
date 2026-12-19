@@ -244,6 +244,7 @@ dependencies {
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
     <!-- Local network permissions (Android 14+ / future enforcement) -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
@@ -535,6 +536,20 @@ dependencies {
     <string name="notification_title">${safeXmlAppName} is running</string>
     <string name="status_stopped">Stopped</string>
     <string name="status_running">Running</string>
+
+    <string name="edit_ip_address">IP Address</string>
+    <string name="edit_power_save">Power save</string>
+    <string name="edit_power_save_hint">Stop when the selected IP disappears and restart when it returns.</string>
+    <string name="edit_auto_start">Auto start</string>
+    <string name="edit_auto_start_hint">Start this server automatically on device boot.</string>
+    <string name="edit_broadcast_hostname">Broadcast hostname (mDNS)</string>
+    <string name="edit_broadcast_hostname_hint">Advertise over mDNS via NsdManager (e.g. every-proxy.local).</string>
+    <string name="edit_hostname_label">Hostname</string>
+    <string name="edit_basic_auth">Basic authentication</string>
+    <string name="edit_test_connection">Test connection</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_save">Save</string>
+    <string name="tap_to_edit_hint">Tap card to edit IP, Power save, Auto start, mDNS &amp; auth</string>
 </resources>
 `,
     },
@@ -1283,10 +1298,14 @@ dependencies {
 
         <!-- 1. HTTP / HTTPS Proxy Card -->
         <com.google.android.material.card.MaterialCardView
+            android:id="@+id/cardHttp"
             style="@style/Widget.ProxyRelay.Card"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="12dp">
+            android:layout_marginBottom="12dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:foreground="?attr/selectableItemBackground">
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -1321,7 +1340,18 @@ dependencies {
                             android:layout_marginTop="2dp"
                             android:text="Stopped · 0.0.0.0:${config.httpPort}"
                             android:textColor="@color/status_stopped"
+                            android:textDirection="ltr"
                             android:textSize="12sp" />
+
+                        <TextView
+                            android:id="@+id/txtHttpMeta"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="@string/tap_to_edit_hint"
+                            android:textColor="@color/text_tertiary"
+                            android:textDirection="ltr"
+                            android:textSize="11sp" />
                     </LinearLayout>
 
                     <com.google.android.material.materialswitch.MaterialSwitch
@@ -1406,10 +1436,14 @@ dependencies {
 
         <!-- 2. SOCKS5 / SOCKS4 Proxy Card -->
         <com.google.android.material.card.MaterialCardView
+            android:id="@+id/cardSocks"
             style="@style/Widget.ProxyRelay.Card"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="12dp">
+            android:layout_marginBottom="12dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:foreground="?attr/selectableItemBackground">
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -1444,7 +1478,18 @@ dependencies {
                             android:layout_marginTop="2dp"
                             android:text="Stopped · 0.0.0.0:${config.socksPort}"
                             android:textColor="@color/status_stopped"
+                            android:textDirection="ltr"
                             android:textSize="12sp" />
+
+                        <TextView
+                            android:id="@+id/txtSocksMeta"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="@string/tap_to_edit_hint"
+                            android:textColor="@color/text_tertiary"
+                            android:textDirection="ltr"
+                            android:textSize="11sp" />
                     </LinearLayout>
 
                     <com.google.android.material.materialswitch.MaterialSwitch
@@ -1529,10 +1574,14 @@ dependencies {
 
         <!-- 3. PAC Server Card -->
         <com.google.android.material.card.MaterialCardView
+            android:id="@+id/cardPac"
             style="@style/Widget.ProxyRelay.Card"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="12dp">
+            android:layout_marginBottom="12dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:foreground="?attr/selectableItemBackground">
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -1567,7 +1616,18 @@ dependencies {
                             android:layout_marginTop="2dp"
                             android:text="Stopped · 0.0.0.0:${config.pacPort}/proxy.pac"
                             android:textColor="@color/status_stopped"
+                            android:textDirection="ltr"
                             android:textSize="12sp" />
+
+                        <TextView
+                            android:id="@+id/txtPacMeta"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="@string/tap_to_edit_hint"
+                            android:textColor="@color/text_tertiary"
+                            android:textDirection="ltr"
+                            android:textSize="11sp" />
                     </LinearLayout>
 
                     <com.google.android.material.materialswitch.MaterialSwitch
@@ -2399,6 +2459,258 @@ dependencies {
         android:textSize="12sp" />
 
 </LinearLayout>
+`,
+    },
+    {
+      path: 'app/src/main/res/layout/bottom_sheet_server_edit.xml',
+      language: 'xml',
+      category: 'layout',
+      description: 'Per-server configuration bottom sheet with IP dropdown, Western-digits port, Power save, Auto start, mDNS hostname, Basic auth, non-saving Test button, and Cancel/Save actions.',
+      content: `<?xml version="1.0" encoding="utf-8"?>
+<androidx.core.widget.NestedScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="20dp">
+
+        <TextView
+            android:id="@+id/txtEditTitle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Edit Server"
+            android:textColor="@color/text_primary"
+            android:textSize="18sp"
+            android:textStyle="bold" />
+
+        <!-- 1. IP Address dropdown -->
+        <com.google.android.material.textfield.TextInputLayout
+            android:id="@+id/tilEditBindIp"
+            style="@style/Widget.Material3.TextInputLayout.OutlinedBox.ExposedDropdownMenu"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:hint="@string/edit_ip_address">
+
+            <AutoCompleteTextView
+                android:id="@+id/actvEditBindIp"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:fontFamily="monospace"
+                android:inputType="none"
+                android:textDirection="ltr"
+                android:textSize="13sp" />
+        </com.google.android.material.textfield.TextInputLayout>
+
+        <!-- 2. Port (Western digits only) -->
+        <com.google.android.material.textfield.TextInputLayout
+            android:id="@+id/tilEditPort"
+            style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:hint="@string/label_port">
+
+            <com.google.android.material.textfield.TextInputEditText
+                android:id="@+id/edtEditPort"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:digits="0123456789"
+                android:fontFamily="monospace"
+                android:inputType="number"
+                android:maxLength="5"
+                android:textDirection="ltr" />
+        </com.google.android.material.textfield.TextInputLayout>
+
+        <!-- 3. Power save -->
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchEditPowerSave"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="@string/edit_power_save"
+            android:textColor="@color/text_primary"
+            android:textSize="14sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/edit_power_save_hint"
+            android:textColor="@color/text_tertiary"
+            android:textSize="11sp" />
+
+        <!-- 4. Auto start -->
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchEditAutoStart"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="@string/edit_auto_start"
+            android:textColor="@color/text_primary"
+            android:textSize="14sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/edit_auto_start_hint"
+            android:textColor="@color/text_tertiary"
+            android:textSize="11sp" />
+
+        <!-- 5. Broadcast hostname (mDNS) -->
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchEditBroadcast"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="@string/edit_broadcast_hostname"
+            android:textColor="@color/text_primary"
+            android:textSize="14sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/edit_broadcast_hostname_hint"
+            android:textColor="@color/text_tertiary"
+            android:textSize="11sp" />
+
+        <com.google.android.material.textfield.TextInputLayout
+            android:id="@+id/groupEditHostname"
+            style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:hint="@string/edit_hostname_label"
+            android:visibility="gone">
+
+            <com.google.android.material.textfield.TextInputEditText
+                android:id="@+id/edtEditHostname"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:fontFamily="monospace"
+                android:inputType="textNoSuggestions"
+                android:maxLines="1"
+                android:textDirection="ltr" />
+        </com.google.android.material.textfield.TextInputLayout>
+
+        <!-- 6. Basic authentication -->
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchEditAuth"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="@string/edit_basic_auth"
+            android:textColor="@color/text_primary"
+            android:textSize="14sp" />
+
+        <LinearLayout
+            android:id="@+id/groupEditAuth"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:baselineAligned="false"
+            android:orientation="horizontal"
+            android:visibility="gone">
+
+            <com.google.android.material.textfield.TextInputLayout
+                style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="6dp"
+                android:layout_weight="1"
+                android:hint="@string/label_username">
+
+                <com.google.android.material.textfield.TextInputEditText
+                    android:id="@+id/edtEditUser"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:inputType="textNoSuggestions"
+                    android:maxLines="1" />
+            </com.google.android.material.textfield.TextInputLayout>
+
+            <com.google.android.material.textfield.TextInputLayout
+                style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
+                android:hint="@string/label_password"
+                app:endIconMode="password_toggle">
+
+                <com.google.android.material.textfield.TextInputEditText
+                    android:id="@+id/edtEditPass"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:inputType="textPassword"
+                    android:maxLines="1" />
+            </com.google.android.material.textfield.TextInputLayout>
+        </LinearLayout>
+
+        <!-- 7. Non-saving Test button & result -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnEditTest"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/edit_test_connection" />
+
+            <ProgressBar
+                android:id="@+id/progressEditTest"
+                android:layout_width="24dp"
+                android:layout_height="24dp"
+                android:layout_marginStart="10dp"
+                android:visibility="gone" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/txtEditTestResult"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:fontFamily="monospace"
+            android:textDirection="ltr"
+            android:textSize="12sp"
+            android:visibility="gone" />
+
+        <!-- 8. Cancel and Save -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:orientation="horizontal">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnEditCancel"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="6dp"
+                android:layout_weight="1"
+                android:text="@string/action_cancel" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnEditSave"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
+                android:text="@string/action_save" />
+        </LinearLayout>
+
+    </LinearLayout>
+</androidx.core.widget.NestedScrollView>
 `,
     },
   ];

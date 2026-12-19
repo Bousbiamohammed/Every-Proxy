@@ -49,6 +49,20 @@ export function BuildGuide({ config }: BuildGuideProps) {
         </p>
       </section>
 
+      {/* Per-Server Edit Sheet */}
+      <section className="rounded-xl border border-[#E2E8F0] bg-white p-6">
+        <h2 className="text-base font-semibold text-[#0F172A]">Per-Server Edit Sheet</h2>
+        <p className="mt-1.5 text-sm leading-relaxed text-[#475569]">
+          Tapping any server card opens <code className="font-mono text-xs">ServerEditBottomSheet</code>{' '}
+          with an IP address dropdown (hotspot/Wi-Fi default), Western-digits port input,{' '}
+          <strong>Power save</strong> (auto-stop when the bound IP disappears and auto-restart when
+          it returns), <strong>Auto start</strong> on boot, <strong>Broadcast hostname</strong> over
+          mDNS via <code className="font-mono text-xs">NsdManager</code>, per-server Basic auth, a
+          non-saving <strong>Test</strong> button, and <strong>Cancel / Save</strong> with instant
+          listener rebinding.
+        </p>
+      </section>
+
       {/* 4-Item Setup Checklist */}
       <section className="rounded-xl border border-[#E2E8F0] bg-white p-6">
         <h2 className="text-base font-semibold text-[#0F172A]">4-Item Setup Checklist Screen</h2>

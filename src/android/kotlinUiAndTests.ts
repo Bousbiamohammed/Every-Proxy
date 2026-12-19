@@ -734,6 +734,366 @@ class SessionLogAdapter : RecyclerView.Adapter<SessionLogAdapter.Holder>() {
 `,
     },
     {
+      path: `${base}/ui/ServerEditBottomSheet.kt`,
+      language: 'kotlin',
+      category: 'kotlin',
+      description: 'Bottom sheet dialog for editing a single server: IP dropdown (hotspot/Wi-Fi default), Western-digits port, Power save, Auto start, mDNS hostname, Basic auth, non-saving Test button, Cancel and Save.',
+      content: `package ${pkg}.ui
+
+import android.os.Bundle
+import android.util.Base64
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ArrayAdapter
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import com.google.android.material.bottomsheet.BottomSheetDialogFragment
+import ${pkg}.R
+import ${pkg}.core.LatinDigits
+import ${pkg}.core.NetworkMonitor
+import ${pkg}.core.ProxyStateStore
+import ${pkg}.data.ProxyPreferences
+import ${pkg}.databinding.BottomSheetServerEditBinding
+import ${pkg}.model.ServerConfig
+import ${pkg}.model.ServerKind
+import ${pkg}.model.ServerStatus
+import ${pkg}.model.UpstreamType
+import ${pkg}.proxy.UpstreamProxyTester
+import ${pkg}.service.ProxyForegroundService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.URL
+
+class ServerEditBottomSheet : BottomSheetDialogFragment() {
+    private var _binding: BottomSheetServerEditBinding? = null
+    private val binding get() = _binding!!
+
+    private lateinit var kind: ServerKind
+    private lateinit var prefs: ProxyPreferences
+    private var selectedBindIp: String = "0.0.0.0"
+
+    private data class IpOption(val ip: String, val label: String) {
+        override fun toString(): String = label
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val raw = arguments?.getString(ARG_KIND) ?: ServerKind.HTTP.name
+        kind = runCatching { ServerKind.valueOf(raw) }.getOrDefault(ServerKind.HTTP)
+    }
+
+    override fun onCreateView(
+        inflater: LayoutInflater,
+        container: ViewGroup?,
+        savedInstanceState: Bundle?
+    ): View {
+        _binding = BottomSheetServerEditBinding.inflate(inflater, container, false)
+        return binding.root
+    }
+
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+        prefs = ProxyPreferences(requireContext())
+
+        val current = currentConfig()
+        binding.txtEditTitle.text = when (kind) {
+            ServerKind.HTTP -> "Edit HTTP / HTTPS Proxy"
+            ServerKind.SOCKS -> "Edit SOCKS5 / SOCKS4 Proxy"
+            ServerKind.PAC -> "Edit PAC Auto-Config Server"
+        }
+
+        // 1. IP Address dropdown listing every local IPv4 + interface name, defaulting to hotspot/Wi-Fi
+        val discovered = NetworkMonitor.discoverIpv4Addresses()
+        val options = buildList {
+            discovered.forEach { info ->
+                val ip = LatinDigits.formatIp(info.ipAddress)
+                add(IpOption(ip, "$ip (\${info.interfaceName} · \${info.label})"))
+            }
+            add(IpOption("0.0.0.0", "0.0.0.0 (All interfaces)"))
+            if (current.bindAddress.isNotBlank() &&
+                current.bindAddress != "0.0.0.0" &&
+                none { it.ip == current.bindAddress }
+            ) {
+                val saved = LatinDigits.formatIp(current.bindAddress)
+                add(0, IpOption(saved, "$saved (saved · offline)"))
+            }
+        }
+
+        val defaultHotspotOrWifi = discovered.firstOrNull {
+            val n = it.interfaceName.lowercase()
+            n.startsWith("ap") || n.startsWith("swlan") || n.startsWith("softap")
+        } ?: discovered.firstOrNull {
+            it.interfaceName.lowercase().startsWith("wlan")
+        } ?: discovered.firstOrNull()
+
+        selectedBindIp = when {
+            current.bindAddress.isNotBlank() && current.bindAddress != "0.0.0.0" -> current.bindAddress
+            defaultHotspotOrWifi != null -> defaultHotspotOrWifi.ipAddress
+            else -> "0.0.0.0"
+        }
+
+        val ipAdapter = ArrayAdapter(requireContext(), android.R.layout.simple_dropdown_item_1line, options)
+        binding.actvEditBindIp.setAdapter(ipAdapter)
+        val initialOption = options.firstOrNull { it.ip == selectedBindIp } ?: options.first()
+        binding.actvEditBindIp.setText(initialOption.label, false)
+        binding.actvEditBindIp.setOnItemClickListener { _, _, position, _ ->
+            selectedBindIp = options[position].ip
+        }
+
+        // 2. Port (Western Latin digits only)
+        LatinDigits.installPortFilter(binding.edtEditPort)
+        binding.edtEditPort.setText(LatinDigits.formatInt(current.port))
+
+        // 3. Power save
+        binding.switchEditPowerSave.isChecked = current.powerSave
+
+        // 4. Auto start (BOOT_COMPLETED)
+        binding.switchEditAutoStart.isChecked = current.autoStart
+
+        // 5. Broadcast hostname (mDNS)
+        binding.switchEditBroadcast.isChecked = current.broadcastHostname
+        binding.edtEditHostname.setText(current.hostname.ifBlank { ServerConfig.defaultHostname(kind) })
+        binding.groupEditHostname.visibility = if (current.broadcastHostname) View.VISIBLE else View.GONE
+        binding.switchEditBroadcast.setOnCheckedChangeListener { _, checked ->
+            binding.groupEditHostname.visibility = if (checked) View.VISIBLE else View.GONE
+        }
+
+        // 6. Basic auth (applied to this server only)
+        binding.switchEditAuth.isChecked = current.authEnabled
+        binding.edtEditUser.setText(current.username)
+        binding.edtEditPass.setText(current.password)
+        binding.groupEditAuth.visibility = if (current.authEnabled) View.VISIBLE else View.GONE
+        binding.switchEditAuth.setOnCheckedChangeListener { _, checked ->
+            binding.groupEditAuth.visibility = if (checked) View.VISIBLE else View.GONE
+        }
+
+        // 7. Non-saving Test button
+        binding.btnEditTest.setOnClickListener { runDraftTest() }
+
+        // 8. Cancel and Save
+        binding.btnEditCancel.setOnClickListener { dismiss() }
+        binding.btnEditSave.setOnClickListener { saveChanges() }
+    }
+
+    private fun currentConfig(): ServerConfig {
+        val state = ProxyStateStore.state.value
+        return when (kind) {
+            ServerKind.HTTP -> state.http
+            ServerKind.SOCKS -> state.socks
+            ServerKind.PAC -> state.pac
+        }
+    }
+
+    private fun runDraftTest() {
+        val port = LatinDigits.toLatinDigits(binding.edtEditPort.text?.toString().orEmpty()).toIntOrNull()
+        if (port == null || port !in 1..65535) {
+            binding.tilEditPort.error = "Port must be 1–65535"
+            return
+        }
+        binding.tilEditPort.error = null
+
+        val authEnabled = binding.switchEditAuth.isChecked
+        val user = binding.edtEditUser.text?.toString()?.trim().orEmpty()
+        val pass = binding.edtEditPass.text?.toString().orEmpty()
+        if (authEnabled && (user.isEmpty() || pass.isEmpty())) {
+            showTestResult(false, "Enter username and password to test Basic auth.")
+            return
+        }
+
+        val testHost = if (selectedBindIp == "0.0.0.0") "127.0.0.1" else LatinDigits.formatIp(selectedBindIp)
+        binding.btnEditTest.isEnabled = false
+        binding.progressEditTest.visibility = View.VISIBLE
+        binding.txtEditTestResult.visibility = View.VISIBLE
+        binding.txtEditTestResult.setTextColor(ContextCompat.getColor(requireContext(), R.color.text_secondary))
+        binding.txtEditTestResult.text = "Testing $testHost:\${LatinDigits.formatInt(port)} without saving..."
+
+        viewLifecycleOwner.lifecycleScope.launch {
+            val (ok, message) = when (kind) {
+                ServerKind.HTTP -> {
+                    val res = UpstreamProxyTester.test(
+                        type = UpstreamType.HTTP,
+                        proxyHost = testHost,
+                        proxyPort = port,
+                        username = if (authEnabled) user else "",
+                        password = if (authEnabled) pass else "",
+                        targetUrl = "http://api.ipify.org"
+                    )
+                    val ms = LatinDigits.formatLong(res.latencyMs)
+                    if (res.success) {
+                        true to "OK ($ms ms) · \${res.statusLine}"
+                    } else {
+                        false to "Failed ($ms ms) · \${res.error ?: res.statusLine}"
+                    }
+                }
+                ServerKind.SOCKS -> {
+                    val res = UpstreamProxyTester.test(
+                        type = UpstreamType.SOCKS5,
+                        proxyHost = testHost,
+                        proxyPort = port,
+                        username = if (authEnabled) user else "",
+                        password = if (authEnabled) pass else "",
+                        targetUrl = "http://api.ipify.org"
+                    )
+                    val ms = LatinDigits.formatLong(res.latencyMs)
+                    if (res.success) {
+                        true to "OK ($ms ms) · \${res.statusLine}"
+                    } else {
+                        false to "Failed ($ms ms) · \${res.error ?: res.statusLine}"
+                    }
+                }
+                ServerKind.PAC -> testPacEndpoint(testHost, port, authEnabled, user, pass)
+            }
+
+            if (!isAdded || _binding == null) return@launch
+            binding.btnEditTest.isEnabled = true
+            binding.progressEditTest.visibility = View.GONE
+            showTestResult(ok, message)
+        }
+    }
+
+    private suspend fun testPacEndpoint(
+        host: String,
+        port: Int,
+        authEnabled: Boolean,
+        user: String,
+        pass: String
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val start = System.currentTimeMillis()
+        try {
+            val url = URL("http://$host:\${LatinDigits.formatInt(port)}/proxy.pac")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5000
+                readTimeout = 5000
+                if (authEnabled) {
+                    val token = Base64.encodeToString("$user:$pass".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                    setRequestProperty("Authorization", "Basic $token")
+                }
+            }
+            val code = conn.responseCode
+            val ms = LatinDigits.formatLong(System.currentTimeMillis() - start)
+            conn.disconnect()
+            if (code in 200..299) {
+                true to "OK ($ms ms) · HTTP \${LatinDigits.formatInt(code)} /proxy.pac"
+            } else {
+                false to "Failed ($ms ms) · HTTP \${LatinDigits.formatInt(code)}"
+            }
+        } catch (e: Exception) {
+            val ms = LatinDigits.formatLong(System.currentTimeMillis() - start)
+            false to "Failed ($ms ms) · \${e.javaClass.simpleName}: \${e.message ?: "Connection failed"}"
+        }
+    }
+
+    private fun showTestResult(ok: Boolean, message: String) {
+        binding.txtEditTestResult.visibility = View.VISIBLE
+        val color = if (ok) R.color.status_running else R.color.status_error
+        binding.txtEditTestResult.setTextColor(ContextCompat.getColor(requireContext(), color))
+        binding.txtEditTestResult.text = LatinDigits.toLatinDigits(message)
+    }
+
+    private fun saveChanges() {
+        val port = LatinDigits.toLatinDigits(binding.edtEditPort.text?.toString().orEmpty()).toIntOrNull()
+        if (port == null || port !in 1..65535) {
+            binding.tilEditPort.error = "Port must be 1–65535"
+            return
+        }
+        binding.tilEditPort.error = null
+
+        val powerSave = binding.switchEditPowerSave.isChecked
+        val autoStart = binding.switchEditAutoStart.isChecked
+        val broadcast = binding.switchEditBroadcast.isChecked
+        val hostname = binding.edtEditHostname.text?.toString()?.trim()
+            ?.takeIf { it.isNotEmpty() } ?: ServerConfig.defaultHostname(kind)
+        val auth = binding.switchEditAuth.isChecked
+        val user = binding.edtEditUser.text?.toString()?.trim().orEmpty()
+        val pass = binding.edtEditPass.text?.toString().orEmpty()
+
+        if (auth && (user.isEmpty() || pass.isEmpty())) {
+            showTestResult(false, "Username and password are required when Basic authentication is ON.")
+            return
+        }
+
+        val bindIp = selectedBindIp.ifBlank { "0.0.0.0" }
+        val wasActiveOrEnabled = when (kind) {
+            ServerKind.HTTP -> {
+                prefs.httpBindAddress = bindIp
+                prefs.httpPort = port
+                prefs.httpPowerSave = powerSave
+                prefs.httpAutoStart = autoStart
+                prefs.httpBroadcastHostname = broadcast
+                prefs.httpHostname = hostname
+                prefs.httpAuthEnabled = auth
+                prefs.httpUsername = user
+                prefs.httpPassword = pass
+                prefs.httpEnabled || ProxyStateStore.state.value.http.status == ServerStatus.RUNNING
+            }
+            ServerKind.SOCKS -> {
+                prefs.socksBindAddress = bindIp
+                prefs.socksPort = port
+                prefs.socksPowerSave = powerSave
+                prefs.socksAutoStart = autoStart
+                prefs.socksBroadcastHostname = broadcast
+                prefs.socksHostname = hostname
+                prefs.socksAuthEnabled = auth
+                prefs.socksUsername = user
+                prefs.socksPassword = pass
+                prefs.socksEnabled || ProxyStateStore.state.value.socks.status == ServerStatus.RUNNING
+            }
+            ServerKind.PAC -> {
+                prefs.pacBindAddress = bindIp
+                prefs.pacPort = port
+                prefs.pacPowerSave = powerSave
+                prefs.pacAutoStart = autoStart
+                prefs.pacBroadcastHostname = broadcast
+                prefs.pacHostname = hostname
+                prefs.pacAuthEnabled = auth
+                prefs.pacUsername = user
+                prefs.pacPassword = pass
+                prefs.pacEnabled || ProxyStateStore.state.value.pac.status == ServerStatus.RUNNING
+            }
+        }
+
+        ProxyStateStore.updateServer(kind) {
+            it.copy(
+                bindAddress = bindIp,
+                port = port,
+                powerSave = powerSave,
+                autoStart = autoStart,
+                broadcastHostname = broadcast,
+                hostname = hostname,
+                authEnabled = auth,
+                username = user,
+                password = pass
+            )
+        }
+
+        if (wasActiveOrEnabled) {
+            ProxyForegroundService.rebindServer(requireContext(), kind)
+        }
+        dismiss()
+    }
+
+    override fun onDestroyView() {
+        super.onDestroyView()
+        _binding = null
+    }
+
+    companion object {
+        private const val ARG_KIND = "arg_kind"
+
+        fun newInstance(kind: ServerKind): ServerEditBottomSheet = ServerEditBottomSheet().apply {
+            arguments = Bundle().apply {
+                putString(ARG_KIND, kind.name)
+            }
+        }
+    }
+}
+`,
+    },
+    {
       path: `${base}/ui/ServerFragment.kt`,
       language: 'kotlin',
       category: 'kotlin',
@@ -907,20 +1267,36 @@ class ServerFragment : Fragment() {
 
     private fun wireControls() {
         binding.switchHttpAuth.setOnCheckedChangeListener { _, checked ->
+            if (suppressToggleCallbacks) return@setOnCheckedChangeListener
             binding.groupHttpAuth.visibility = if (checked) View.VISIBLE else View.GONE
             prefs.httpAuthEnabled = checked
             ProxyStateStore.updateServer(ServerKind.HTTP) { it.copy(authEnabled = checked) }
         }
 
         binding.switchSocksAuth.setOnCheckedChangeListener { _, checked ->
+            if (suppressToggleCallbacks) return@setOnCheckedChangeListener
             binding.groupSocksAuth.visibility = if (checked) View.VISIBLE else View.GONE
             prefs.socksAuthEnabled = checked
             ProxyStateStore.updateServer(ServerKind.SOCKS) { it.copy(authEnabled = checked) }
         }
 
         binding.switchStartOnBoot.setOnCheckedChangeListener { _, checked ->
+            if (suppressToggleCallbacks) return@setOnCheckedChangeListener
             prefs.startOnBoot = checked
             ProxyStateStore.setStartOnBoot(checked)
+        }
+
+        binding.cardHttp.setOnClickListener {
+            ServerEditBottomSheet.newInstance(ServerKind.HTTP)
+                .show(parentFragmentManager, "edit_http")
+        }
+        binding.cardSocks.setOnClickListener {
+            ServerEditBottomSheet.newInstance(ServerKind.SOCKS)
+                .show(parentFragmentManager, "edit_socks")
+        }
+        binding.cardPac.setOnClickListener {
+            ServerEditBottomSheet.newInstance(ServerKind.PAC)
+                .show(parentFragmentManager, "edit_pac")
         }
 
         binding.switchHttp.setOnCheckedChangeListener { _, checked ->
@@ -1113,6 +1489,10 @@ class ServerFragment : Fragment() {
                         binding.switchHttp.isChecked = state.http.status == ServerStatus.RUNNING
                         binding.switchSocks.isChecked = state.socks.status == ServerStatus.RUNNING
                         binding.switchPac.isChecked = state.pac.status == ServerStatus.RUNNING
+                        binding.switchHttpAuth.isChecked = state.http.authEnabled
+                        binding.groupHttpAuth.visibility = if (state.http.authEnabled) View.VISIBLE else View.GONE
+                        binding.switchSocksAuth.isChecked = state.socks.authEnabled
+                        binding.groupSocksAuth.visibility = if (state.socks.authEnabled) View.VISIBLE else View.GONE
                         binding.switchStartOnBoot.isChecked = state.startOnBoot
                         suppressToggleCallbacks = false
 
@@ -1120,9 +1500,40 @@ class ServerFragment : Fragment() {
                         val socksPortStr = LatinDigits.formatInt(state.socks.port)
                         val pacPortStr = LatinDigits.formatInt(state.pac.port)
 
-                        bindStatus(binding.txtHttpStatus, state.http.status, "0.0.0.0:$httpPortStr", state.http.error)
-                        bindStatus(binding.txtSocksStatus, state.socks.status, "0.0.0.0:$socksPortStr", state.socks.error)
-                        bindStatus(binding.txtPacStatus, state.pac.status, "0.0.0.0:$pacPortStr/proxy.pac", state.pac.error)
+                        val httpBind = LatinDigits.formatIp(state.http.bindAddress)
+                        val socksBind = LatinDigits.formatIp(state.socks.bindAddress)
+                        val pacBind = LatinDigits.formatIp(state.pac.bindAddress)
+
+                        bindStatus(binding.txtHttpStatus, state.http.status, "$httpBind:$httpPortStr", state.http.error)
+                        bindStatus(binding.txtSocksStatus, state.socks.status, "$socksBind:$socksPortStr", state.socks.error)
+                        bindStatus(binding.txtPacStatus, state.pac.status, "$pacBind:$pacPortStr/proxy.pac", state.pac.error)
+
+                        binding.txtHttpMeta.text = formatServerMeta(state.http)
+                        binding.txtSocksMeta.text = formatServerMeta(state.socks)
+                        binding.txtPacMeta.text = formatServerMeta(state.pac)
+
+                        // Keep inline card fields synced after Save in ServerEditBottomSheet
+                        if (binding.edtHttpPort.text?.toString() != httpPortStr && !binding.edtHttpPort.hasFocus()) {
+                            binding.edtHttpPort.setText(httpPortStr)
+                        }
+                        if (binding.edtHttpUser.text?.toString() != state.http.username && !binding.edtHttpUser.hasFocus()) {
+                            binding.edtHttpUser.setText(state.http.username)
+                        }
+                        if (binding.edtHttpPass.text?.toString() != state.http.password && !binding.edtHttpPass.hasFocus()) {
+                            binding.edtHttpPass.setText(state.http.password)
+                        }
+                        if (binding.edtSocksPort.text?.toString() != socksPortStr && !binding.edtSocksPort.hasFocus()) {
+                            binding.edtSocksPort.setText(socksPortStr)
+                        }
+                        if (binding.edtSocksUser.text?.toString() != state.socks.username && !binding.edtSocksUser.hasFocus()) {
+                            binding.edtSocksUser.setText(state.socks.username)
+                        }
+                        if (binding.edtSocksPass.text?.toString() != state.socks.password && !binding.edtSocksPass.hasFocus()) {
+                            binding.edtSocksPass.setText(state.socks.password)
+                        }
+                        if (binding.edtPacPort.text?.toString() != pacPortStr && !binding.edtPacPort.hasFocus()) {
+                            binding.edtPacPort.setText(pacPortStr)
+                        }
 
                         if (!state.systemNotice.isNullOrBlank()) {
                             binding.cardSystemNotice.visibility = View.VISIBLE
@@ -1143,9 +1554,9 @@ class ServerFragment : Fragment() {
 
                         val primaryIp = LatinDigits.formatIp(state.addresses.firstOrNull()?.ipAddress ?: "127.0.0.1")
                         binding.txtProxyDetails.text = buildString {
-                            append("HTTP Proxy: $primaryIp:$httpPortStr · Auth: \${if (state.http.authEnabled) "ON (\${state.http.username})" else "OFF"}\\n")
-                            append("SOCKS Proxy: $primaryIp:$socksPortStr · Auth: \${if (state.socks.authEnabled) "ON (\${state.socks.username})" else "OFF"}\\n")
-                            append("PAC File: http://$primaryIp:$pacPortStr/proxy.pac")
+                            append("HTTP Proxy: $httpBind:$httpPortStr · Auth: \${if (state.http.authEnabled) "ON (\${state.http.username})" else "OFF"}\\n")
+                            append("SOCKS Proxy: $socksBind:$socksPortStr · Auth: \${if (state.socks.authEnabled) "ON (\${state.socks.username})" else "OFF"}\\n")
+                            append("PAC File: http://$primaryIp:$pacPortStr/proxy.pac · Auth: \${if (state.pac.authEnabled) "ON (\${state.pac.username})" else "OFF"}")
                         }
 
                         currentSetupPageUrl = "http://$primaryIp:$pacPortStr/setup"
@@ -1194,6 +1605,20 @@ class ServerFragment : Fragment() {
                     }
                 }
             }
+        }
+    }
+
+    private fun formatServerMeta(cfg: ${pkg}.model.ServerConfig): String {
+        val flags = buildList {
+            if (cfg.powerSave) add("Power save")
+            if (cfg.autoStart) add("Auto start")
+            if (cfg.broadcastHostname) add("mDNS: \${cfg.hostname}")
+            if (cfg.authEnabled) add("Auth")
+        }
+        return if (flags.isEmpty()) {
+            getString(R.string.tap_to_edit_hint)
+        } else {
+            flags.joinToString(" · ")
         }
     }
 
@@ -1499,6 +1924,19 @@ Native Kotlin + XML Material Components Android application (\`minSdk ${config.m
 
 - **Automatic**: PAC URL for each interface with Copy and QR code buttons, the Windows path (\`Settings, Network & Internet, Proxy, Use setup script.\`), and the \`/setup\` page link.
 - **Manual**: Plain IP and port for HTTP and SOCKS on each active interface.
+
+## Per-Server Edit Sheet
+
+Tap any server card (HTTP, SOCKS, or PAC) to open \`ServerEditBottomSheet\` with:
+
+1. **IP Address** dropdown (all discovered local IPv4 interfaces plus \`0.0.0.0\`, defaulting to hotspot or Wi-Fi).
+2. **Port** numeric field enforcing Western (\`0-9\`) digits.
+3. **Power save** toggle: stops the server when its selected IP disappears and restarts it automatically when that IP returns.
+4. **Auto start** toggle: starts that specific server on \`BOOT_COMPLETED\`.
+5. **Broadcast hostname (mDNS)** toggle: advertises the proxy via \`NsdManager\` (e.g. \`every-proxy.local\`).
+6. **Basic authentication** toggle with per-server username and password.
+7. **Test connection** button verifying the draft settings without saving.
+8. **Cancel** and **Save** (immediately rebinds running servers).
 
 ## Background Survivability on Modern Android
 

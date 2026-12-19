@@ -25,13 +25,26 @@ enum class UpstreamType { HTTP, SOCKS5, SOCKS4 }
 data class ServerConfig(
     val kind: ServerKind,
     val enabled: Boolean = false,
+    val bindAddress: String = "0.0.0.0",
     val port: Int,
+    val powerSave: Boolean = false,
+    val autoStart: Boolean = false,
+    val broadcastHostname: Boolean = false,
+    val hostname: String = defaultHostname(kind),
     val authEnabled: Boolean = false,
     val username: String = "",
     val password: String = "",
     val status: ServerStatus = ServerStatus.STOPPED,
     val error: String? = null
-)
+) {
+    companion object {
+        fun defaultHostname(kind: ServerKind): String = when (kind) {
+            ServerKind.HTTP -> "http-proxy.local"
+            ServerKind.SOCKS -> "socks-proxy.local"
+            ServerKind.PAC -> "pac-proxy.local"
+        }
+    }
+}
 
 data class NetworkAddressInfo(
     val interfaceName: String,
@@ -99,14 +112,16 @@ data class ProxyUiState(
 }
 
 object BindErrorFormatter {
-    fun format(port: Int, error: Throwable): String {
+    fun format(port: Int, error: Throwable): String = format("0.0.0.0", port, error)
+
+    fun format(bindAddress: String, port: Int, error: Throwable): String {
         val type = error.javaClass.simpleName
         val detail = error.message?.takeIf { it.isNotBlank() } ?: "Socket bind failed"
         val portText = String.format(java.util.Locale.ROOT, "%d", port)
         return if (isLocalNetworkPermissionBlock(error)) {
-            "$type on 0.0.0.0:$portText: $detail (local network permission denied or blocked by OS)"
+            "$type on $bindAddress:$portText: $detail (local network permission denied or blocked by OS)"
         } else {
-            "$type on 0.0.0.0:$portText: $detail"
+            "$type on $bindAddress:$portText: $detail"
         }
     }
 
@@ -208,9 +223,29 @@ class ProxyPreferences(context: Context) {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    var httpBindAddress: String
+        get() = prefs.getString(KEY_HTTP_BIND_IP, "0.0.0.0") ?: "0.0.0.0"
+        set(value) = prefs.edit().putString(KEY_HTTP_BIND_IP, value).apply()
+
     var httpPort: Int
         get() = prefs.getInt(KEY_HTTP_PORT, ${config.httpPort})
         set(value) = prefs.edit().putInt(KEY_HTTP_PORT, value).apply()
+
+    var httpPowerSave: Boolean
+        get() = prefs.getBoolean(KEY_HTTP_POWER_SAVE, false)
+        set(value) = prefs.edit().putBoolean(KEY_HTTP_POWER_SAVE, value).apply()
+
+    var httpAutoStart: Boolean
+        get() = prefs.getBoolean(KEY_HTTP_AUTO_START, false)
+        set(value) = prefs.edit().putBoolean(KEY_HTTP_AUTO_START, value).apply()
+
+    var httpBroadcastHostname: Boolean
+        get() = prefs.getBoolean(KEY_HTTP_BROADCAST_MDNS, false)
+        set(value) = prefs.edit().putBoolean(KEY_HTTP_BROADCAST_MDNS, value).apply()
+
+    var httpHostname: String
+        get() = prefs.getString(KEY_HTTP_HOSTNAME, "http-proxy.local") ?: "http-proxy.local"
+        set(value) = prefs.edit().putString(KEY_HTTP_HOSTNAME, value).apply()
 
     var httpAuthEnabled: Boolean
         get() = prefs.getBoolean(KEY_HTTP_AUTH, false)
@@ -224,9 +259,29 @@ class ProxyPreferences(context: Context) {
         get() = prefs.getString(KEY_HTTP_PASS, "") ?: ""
         set(value) = prefs.edit().putString(KEY_HTTP_PASS, value).apply()
 
+    var socksBindAddress: String
+        get() = prefs.getString(KEY_SOCKS_BIND_IP, "0.0.0.0") ?: "0.0.0.0"
+        set(value) = prefs.edit().putString(KEY_SOCKS_BIND_IP, value).apply()
+
     var socksPort: Int
         get() = prefs.getInt(KEY_SOCKS_PORT, ${config.socksPort})
         set(value) = prefs.edit().putInt(KEY_SOCKS_PORT, value).apply()
+
+    var socksPowerSave: Boolean
+        get() = prefs.getBoolean(KEY_SOCKS_POWER_SAVE, false)
+        set(value) = prefs.edit().putBoolean(KEY_SOCKS_POWER_SAVE, value).apply()
+
+    var socksAutoStart: Boolean
+        get() = prefs.getBoolean(KEY_SOCKS_AUTO_START, false)
+        set(value) = prefs.edit().putBoolean(KEY_SOCKS_AUTO_START, value).apply()
+
+    var socksBroadcastHostname: Boolean
+        get() = prefs.getBoolean(KEY_SOCKS_BROADCAST_MDNS, false)
+        set(value) = prefs.edit().putBoolean(KEY_SOCKS_BROADCAST_MDNS, value).apply()
+
+    var socksHostname: String
+        get() = prefs.getString(KEY_SOCKS_HOSTNAME, "socks-proxy.local") ?: "socks-proxy.local"
+        set(value) = prefs.edit().putString(KEY_SOCKS_HOSTNAME, value).apply()
 
     var socksAuthEnabled: Boolean
         get() = prefs.getBoolean(KEY_SOCKS_AUTH, false)
@@ -240,9 +295,41 @@ class ProxyPreferences(context: Context) {
         get() = prefs.getString(KEY_SOCKS_PASS, "") ?: ""
         set(value) = prefs.edit().putString(KEY_SOCKS_PASS, value).apply()
 
+    var pacBindAddress: String
+        get() = prefs.getString(KEY_PAC_BIND_IP, "0.0.0.0") ?: "0.0.0.0"
+        set(value) = prefs.edit().putString(KEY_PAC_BIND_IP, value).apply()
+
     var pacPort: Int
         get() = prefs.getInt(KEY_PAC_PORT, ${config.pacPort})
         set(value) = prefs.edit().putInt(KEY_PAC_PORT, value).apply()
+
+    var pacPowerSave: Boolean
+        get() = prefs.getBoolean(KEY_PAC_POWER_SAVE, false)
+        set(value) = prefs.edit().putBoolean(KEY_PAC_POWER_SAVE, value).apply()
+
+    var pacAutoStart: Boolean
+        get() = prefs.getBoolean(KEY_PAC_AUTO_START, false)
+        set(value) = prefs.edit().putBoolean(KEY_PAC_AUTO_START, value).apply()
+
+    var pacBroadcastHostname: Boolean
+        get() = prefs.getBoolean(KEY_PAC_BROADCAST_MDNS, false)
+        set(value) = prefs.edit().putBoolean(KEY_PAC_BROADCAST_MDNS, value).apply()
+
+    var pacHostname: String
+        get() = prefs.getString(KEY_PAC_HOSTNAME, "pac-proxy.local") ?: "pac-proxy.local"
+        set(value) = prefs.edit().putString(KEY_PAC_HOSTNAME, value).apply()
+
+    var pacAuthEnabled: Boolean
+        get() = prefs.getBoolean(KEY_PAC_AUTH, false)
+        set(value) = prefs.edit().putBoolean(KEY_PAC_AUTH, value).apply()
+
+    var pacUsername: String
+        get() = prefs.getString(KEY_PAC_USER, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_PAC_USER, value).apply()
+
+    var pacPassword: String
+        get() = prefs.getString(KEY_PAC_PASS, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_PAC_PASS, value).apply()
 
     var httpEnabled: Boolean
         get() = prefs.getBoolean(KEY_HTTP_ENABLED, false)
@@ -283,22 +370,44 @@ class ProxyPreferences(context: Context) {
     val anyServerSavedEnabled: Boolean
         get() = httpEnabled || socksEnabled || pacEnabled
 
+    val anyServerAutoStart: Boolean
+        get() = httpAutoStart || socksAutoStart || pacAutoStart || (startOnBoot && anyServerSavedEnabled)
+
     companion object {
         private const val PREFS_NAME = "proxyrelay_prefs"
+        private const val KEY_HTTP_BIND_IP = "http_bind_ip"
         private const val KEY_HTTP_PORT = "http_port"
+        private const val KEY_HTTP_POWER_SAVE = "http_power_save"
+        private const val KEY_HTTP_AUTO_START = "http_auto_start"
+        private const val KEY_HTTP_BROADCAST_MDNS = "http_broadcast_mdns"
+        private const val KEY_HTTP_HOSTNAME = "http_hostname"
         private const val KEY_HTTP_AUTH = "http_auth"
         private const val KEY_HTTP_USER = "http_user"
         private const val KEY_HTTP_PASS = "http_pass"
         private const val KEY_HTTP_ENABLED = "http_enabled"
 
+        private const val KEY_SOCKS_BIND_IP = "socks_bind_ip"
         private const val KEY_SOCKS_PORT = "socks_port"
+        private const val KEY_SOCKS_POWER_SAVE = "socks_power_save"
+        private const val KEY_SOCKS_AUTO_START = "socks_auto_start"
+        private const val KEY_SOCKS_BROADCAST_MDNS = "socks_broadcast_mdns"
+        private const val KEY_SOCKS_HOSTNAME = "socks_hostname"
         private const val KEY_SOCKS_AUTH = "socks_auth"
         private const val KEY_SOCKS_USER = "socks_user"
         private const val KEY_SOCKS_PASS = "socks_pass"
         private const val KEY_SOCKS_ENABLED = "socks_enabled"
 
+        private const val KEY_PAC_BIND_IP = "pac_bind_ip"
         private const val KEY_PAC_PORT = "pac_port"
+        private const val KEY_PAC_POWER_SAVE = "pac_power_save"
+        private const val KEY_PAC_AUTO_START = "pac_auto_start"
+        private const val KEY_PAC_BROADCAST_MDNS = "pac_broadcast_mdns"
+        private const val KEY_PAC_HOSTNAME = "pac_hostname"
+        private const val KEY_PAC_AUTH = "pac_auth"
+        private const val KEY_PAC_USER = "pac_user"
+        private const val KEY_PAC_PASS = "pac_pass"
         private const val KEY_PAC_ENABLED = "pac_enabled"
+
         private const val KEY_START_ON_BOOT = "start_on_boot"
         private const val KEY_OEM_GUIDE_SHOWN = "oem_guide_shown"
         private const val KEY_SERVICE_EXPECTED_ALIVE = "service_expected_alive"
@@ -626,7 +735,12 @@ object ProxyStateStore {
                 http = ServerConfig(
                     kind = ServerKind.HTTP,
                     enabled = prefs.httpEnabled,
+                    bindAddress = prefs.httpBindAddress,
                     port = prefs.httpPort,
+                    powerSave = prefs.httpPowerSave,
+                    autoStart = prefs.httpAutoStart,
+                    broadcastHostname = prefs.httpBroadcastHostname,
+                    hostname = prefs.httpHostname,
                     authEnabled = prefs.httpAuthEnabled,
                     username = prefs.httpUsername,
                     password = prefs.httpPassword,
@@ -636,7 +750,12 @@ object ProxyStateStore {
                 socks = ServerConfig(
                     kind = ServerKind.SOCKS,
                     enabled = prefs.socksEnabled,
+                    bindAddress = prefs.socksBindAddress,
                     port = prefs.socksPort,
+                    powerSave = prefs.socksPowerSave,
+                    autoStart = prefs.socksAutoStart,
+                    broadcastHostname = prefs.socksBroadcastHostname,
+                    hostname = prefs.socksHostname,
                     authEnabled = prefs.socksAuthEnabled,
                     username = prefs.socksUsername,
                     password = prefs.socksPassword,
@@ -646,7 +765,15 @@ object ProxyStateStore {
                 pac = ServerConfig(
                     kind = ServerKind.PAC,
                     enabled = prefs.pacEnabled,
+                    bindAddress = prefs.pacBindAddress,
                     port = prefs.pacPort,
+                    powerSave = prefs.pacPowerSave,
+                    autoStart = prefs.pacAutoStart,
+                    broadcastHostname = prefs.pacBroadcastHostname,
+                    hostname = prefs.pacHostname,
+                    authEnabled = prefs.pacAuthEnabled,
+                    username = prefs.pacUsername,
+                    password = prefs.pacPassword,
                     status = pacStatus,
                     error = if (wasKilled && prefs.pacEnabled) "Killed by system" else current.pac.error
                 ),
@@ -954,6 +1081,7 @@ import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 
 class HttpProxyServer(
+    val bindAddress: String = "0.0.0.0",
     val port: Int,
     private val authEnabled: Boolean,
     private val username: String,
@@ -974,12 +1102,12 @@ class HttpProxyServer(
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val socket = ServerSocket().apply {
             reuseAddress = true
-            bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), port), 64)
+            bind(InetSocketAddress(InetAddress.getByName(bindAddress), port), 64)
         }
         serverScope = scope
         serverSocket = socket
         isRunning = true
-        logger.info("HTTP", "Listening on 0.0.0.0:$port (auth=\${if (authEnabled) "on" else "off"})")
+        logger.info("HTTP", "Listening on $bindAddress:$port (auth=\${if (authEnabled) "on" else "off"})")
 
         scope.launch {
             while (isActive && !socket.isClosed) {
@@ -1195,6 +1323,7 @@ import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 
 class SocksProxyServer(
+    val bindAddress: String = "0.0.0.0",
     val port: Int,
     private val authEnabled: Boolean,
     private val username: String,
@@ -1215,12 +1344,12 @@ class SocksProxyServer(
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val socket = ServerSocket().apply {
             reuseAddress = true
-            bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), port), 64)
+            bind(InetSocketAddress(InetAddress.getByName(bindAddress), port), 64)
         }
         serverScope = scope
         serverSocket = socket
         isRunning = true
-        logger.info("SOCKS", "Listening on 0.0.0.0:$port (v5+v4 fallback, auth=\${if (authEnabled) "on" else "off"})")
+        logger.info("SOCKS", "Listening on $bindAddress:$port (v5+v4 fallback, auth=\${if (authEnabled) "on" else "off"})")
 
         scope.launch {
             while (isActive && !socket.isClosed) {
@@ -1470,9 +1599,13 @@ import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 
 class PacHttpServer(
+    val bindAddress: String = "0.0.0.0",
     val port: Int,
     private val httpProxyPortProvider: () -> Int,
     private val socksProxyPortProvider: () -> Int = { ${config.socksPort} },
+    private val authEnabled: Boolean = false,
+    private val username: String = "",
+    private val password: String = "",
     private val meter: TrafficMeter,
     private val logger: SessionLogger
 ) {
@@ -1489,12 +1622,12 @@ class PacHttpServer(
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val socket = ServerSocket().apply {
             reuseAddress = true
-            bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), port), 32)
+            bind(InetSocketAddress(InetAddress.getByName(bindAddress), port), 32)
         }
         serverScope = scope
         serverSocket = socket
         isRunning = true
-        logger.info("PAC", "Listening on 0.0.0.0:$port (/proxy.pac & /setup)")
+        logger.info("PAC", "Listening on $bindAddress:$port (/proxy.pac & /setup, auth=\${if (authEnabled) "on" else "off"})")
 
         scope.launch {
             while (isActive && !socket.isClosed) {
@@ -1530,12 +1663,27 @@ class PacHttpServer(
             val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.ISO_8859_1))
             val requestLine = reader.readLine() ?: return
             var hostHeader: String? = null
+            var authHeader: String? = null
             while (true) {
                 val line = reader.readLine() ?: break
                 if (line.isEmpty()) break
                 if (line.startsWith("Host:", ignoreCase = true)) {
                     hostHeader = line.substring(5).trim().substringBefore(":")
+                } else if (line.startsWith("Authorization:", ignoreCase = true)) {
+                    authHeader = line.substring(14).trim()
                 }
+            }
+
+            if (authEnabled && !HttpProxyServer.isAuthorized(authHeader, username, password)) {
+                val unauth = "HTTP/1.1 401 Unauthorized\\r\\n" +
+                    "WWW-Authenticate: Basic realm=\\"ProxyRelay\\"\\r\\n" +
+                    "Content-Length: 0\\r\\n" +
+                    "Connection: close\\r\\n\\r\\n"
+                val out = unauth.toByteArray(Charsets.ISO_8859_1)
+                client.getOutputStream().write(out)
+                client.getOutputStream().flush()
+                logger.warn("PAC", "401 auth rejected")
+                return
             }
 
             val proxyHost = hostHeader.takeUnless { it.isNullOrBlank() }
@@ -1861,10 +2009,102 @@ object UpstreamProxyTester {
 `,
     },
     {
+      path: `${base}/core/MdnsBroadcaster.kt`,
+      language: 'kotlin',
+      category: 'kotlin',
+      description: 'Advertises active proxy servers over mDNS using Android NsdManager so clients can connect by hostname.',
+      content: `package ${pkg}.core
+
+import android.content.Context
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import ${pkg}.model.ServerKind
+import java.util.concurrent.ConcurrentHashMap
+
+class MdnsBroadcaster(
+    context: Context,
+    private val logger: SessionLogger
+) {
+    private val nsdManager = context.applicationContext.getSystemService(Context.NSD_SERVICE) as NsdManager
+    private val listeners = ConcurrentHashMap<ServerKind, NsdManager.RegistrationListener>()
+    private val activeSignatures = ConcurrentHashMap<ServerKind, String>()
+
+    fun sync(kind: ServerKind, shouldAdvertise: Boolean, hostname: String, port: Int) {
+        if (!shouldAdvertise) {
+            unregister(kind)
+            return
+        }
+        val cleanName = sanitizeServiceName(hostname, kind)
+        val signature = "$cleanName:$port"
+        if (activeSignatures[kind] == signature && listeners.containsKey(kind)) return
+
+        unregister(kind)
+
+        val serviceType = when (kind) {
+            ServerKind.HTTP -> "_http._tcp."
+            ServerKind.SOCKS -> "_socks._tcp."
+            ServerKind.PAC -> "_http._tcp."
+        }
+        val info = NsdServiceInfo().apply {
+            serviceName = cleanName
+            this.serviceType = serviceType
+            this.port = port
+        }
+
+        val listener = object : NsdManager.RegistrationListener {
+            override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
+                logger.info(kind.name, "mDNS registered: \${serviceInfo.serviceName}.local (:$port)")
+            }
+
+            override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                logger.warn(kind.name, "mDNS registration failed (code=$errorCode)")
+                listeners.remove(kind)
+                activeSignatures.remove(kind)
+            }
+
+            override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {
+                logger.info(kind.name, "mDNS unregistered: \${serviceInfo.serviceName}.local")
+            }
+
+            override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                logger.warn(kind.name, "mDNS unregister failed (code=$errorCode)")
+            }
+        }
+
+        runCatching {
+            nsdManager.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
+            listeners[kind] = listener
+            activeSignatures[kind] = signature
+        }.onFailure { err ->
+            logger.warn(kind.name, "mDNS unavailable: \${err.message ?: err.javaClass.simpleName}")
+        }
+    }
+
+    fun unregister(kind: ServerKind) {
+        val listener = listeners.remove(kind)
+        activeSignatures.remove(kind)
+        if (listener != null) {
+            runCatching { nsdManager.unregisterService(listener) }
+        }
+    }
+
+    fun unregisterAll() {
+        ServerKind.values().forEach { unregister(it) }
+    }
+
+    private fun sanitizeServiceName(raw: String, kind: ServerKind): String {
+        val stripped = raw.trim().removeSuffix(".local").replace(Regex("[^a-zA-Z0-9-]"), "-")
+            .trim('-')
+        return if (stripped.isNotEmpty()) stripped.take(40) else "\${kind.name.lowercase()}-proxy"
+    }
+}
+`,
+    },
+    {
       path: `${base}/receiver/BootCompletedReceiver.kt`,
       language: 'kotlin',
       category: 'kotlin',
-      description: 'BroadcastReceiver for BOOT_COMPLETED that restarts saved proxy servers if start-on-boot is enabled.',
+      description: 'BroadcastReceiver for BOOT_COMPLETED that restarts servers with per-server autoStart enabled.',
       content: `package ${pkg}.receiver
 
 import android.Manifest
@@ -1882,7 +2122,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
         val prefs = ProxyPreferences(context)
-        if (!prefs.startOnBoot || !prefs.anyServerSavedEnabled) return
+        if (!prefs.anyServerAutoStart) return
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -1896,6 +2136,11 @@ class BootCompletedReceiver : BroadcastReceiver() {
                 return
             }
         }
+
+        // Enable only the servers configured for Auto start on boot
+        if (prefs.httpAutoStart) prefs.httpEnabled = true
+        if (prefs.socksAutoStart) prefs.socksEnabled = true
+        if (prefs.pacAutoStart) prefs.pacEnabled = true
 
         ProxyStateStore.loadFromPrefs(context, serviceIsRunning = false)
         val serviceIntent = Intent(context, ProxyForegroundService::class.java).apply {
@@ -1920,7 +2165,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
       path: `${base}/service/ProxyForegroundService.kt`,
       language: 'kotlin',
       category: 'kotlin',
-      description: 'Hardened Android 15 specialUse foreground service: startForeground within 5s, active IP+port notification, PARTIAL_WAKE_LOCK, START_STICKY, NetworkCallback rebind, full teardown in onDestroy and onTaskRemoved.',
+      description: 'Hardened Android 15 specialUse foreground service with per-server IP binding, optional Basic auth, mDNS broadcasting via NsdManager, Power save auto-pause/resume, and immediate rebinding.',
       content: `package ${pkg}.service
 
 import android.app.Notification
@@ -1937,6 +2182,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import ${pkg}.ProxyRelayApp
 import ${pkg}.R
+import ${pkg}.core.LatinDigits
+import ${pkg}.core.MdnsBroadcaster
 import ${pkg}.core.NetworkMonitor
 import ${pkg}.core.ProxyStateStore
 import ${pkg}.data.ProxyPreferences
@@ -1965,6 +2212,7 @@ class ProxyForegroundService : Service() {
     private var rebindJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var networkMonitor: NetworkMonitor? = null
+    private var mdnsBroadcaster: MdnsBroadcaster? = null
 
     private var httpServer: HttpProxyServer? = null
     private var socksServer: SocksProxyServer? = null
@@ -1974,10 +2222,12 @@ class ProxyForegroundService : Service() {
         super.onCreate()
         ProxyStateStore.setServiceAlive(true)
         ProxyStateStore.loadFromPrefs(this, serviceIsRunning = true)
+        mdnsBroadcaster = MdnsBroadcaster(this, ProxyStateStore.logger)
 
         networkMonitor = NetworkMonitor(this) { addresses, signatureChanged ->
             ProxyStateStore.setAddresses(addresses)
-            if (signatureChanged && ProxyStateStore.state.value.anyRunning) {
+            val prefs = ProxyPreferences(this)
+            if (signatureChanged && (ProxyStateStore.state.value.anyRunning || prefs.anyServerSavedEnabled)) {
                 scheduleRebind()
             } else {
                 updateNotification()
@@ -2011,10 +2261,25 @@ class ProxyForegroundService : Service() {
                 return START_NOT_STICKY
             }
 
+            ACTION_REBIND_SERVER -> {
+                val kindName = intent.getStringExtra(EXTRA_SERVER_KIND)
+                val targetKind = kindName?.let { runCatching { ServerKind.valueOf(it) }.getOrNull() }
+                ProxyStateStore.loadFromPrefs(this, serviceIsRunning = true)
+                syncServersWithPrefs(forceRebind = false, rebindKind = targetKind)
+                updateWakeLock()
+                updateNotification()
+                if (!ProxyStateStore.state.value.anyRunning && !prefs.anyServerSavedEnabled) {
+                    prefs.serviceExpectedAlive = false
+                    releaseAllResources(reason = "No servers enabled")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+            }
+
             null -> {
                 // Process was killed and recreated by START_STICKY
                 ProxyStateStore.loadFromPrefs(this, serviceIsRunning = true)
-                val ts = timeFmt.format(Date())
+                val ts = LatinDigits.toLatinDigits(timeFmt.format(Date()))
                 if (!prefs.anyServerSavedEnabled) {
                     prefs.serviceExpectedAlive = false
                     releaseAllResources(reason = "No enabled servers after restart")
@@ -2033,7 +2298,8 @@ class ProxyForegroundService : Service() {
                 ProxyStateStore.loadFromPrefs(this, serviceIsRunning = true)
                 syncServersWithPrefs(forceRebind = true)
                 updateWakeLock()
-                val msg = "Restarted saved servers after device boot (\${timeFmt.format(Date())})."
+                val ts = LatinDigits.toLatinDigits(timeFmt.format(Date()))
+                val msg = "Restarted saved servers after device boot ($ts)."
                 ProxyStateStore.setSystemNotice(this, msg, needsRestart = false)
                 ProxyStateStore.logger.info("SVC", msg)
                 updateNotification()
@@ -2045,7 +2311,7 @@ class ProxyForegroundService : Service() {
                 syncServersWithPrefs(forceRebind = false)
                 updateWakeLock()
                 updateNotification()
-                if (!ProxyStateStore.state.value.anyRunning) {
+                if (!ProxyStateStore.state.value.anyRunning && !prefs.anyServerSavedEnabled) {
                     prefs.serviceExpectedAlive = false
                     releaseAllResources(reason = "No servers running")
                     stopSelf()
@@ -2054,12 +2320,12 @@ class ProxyForegroundService : Service() {
             }
         }
 
-        prefs.serviceExpectedAlive = ProxyStateStore.state.value.anyRunning
+        prefs.serviceExpectedAlive = ProxyStateStore.state.value.anyRunning || prefs.anyServerSavedEnabled
         return START_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Cleanly release sockets, wake lock, and notification when user swipes away task
+        // Cleanly release sockets, mDNS, wake lock, and notification when user swipes away task
         val prefs = ProxyPreferences(this)
         prefs.serviceExpectedAlive = false
         ProxyStateStore.setSystemNotice(
@@ -2076,6 +2342,7 @@ class ProxyForegroundService : Service() {
         releaseAllResources(reason = "Service destroyed")
         networkMonitor?.stop()
         networkMonitor = null
+        mdnsBroadcaster = null
         rebindJob?.cancel()
         tickerJob?.cancel()
         serviceScope.cancel()
@@ -2105,20 +2372,38 @@ class ProxyForegroundService : Service() {
             delay(500L)
             ProxyStateStore.logger.info("NET", "Network/hotspot changed — rebinding active listeners")
             syncServersWithPrefs(forceRebind = true)
+            updateWakeLock()
             updateNotification()
         }
     }
 
-    private fun syncServersWithPrefs(forceRebind: Boolean) {
+    private fun syncServersWithPrefs(forceRebind: Boolean, rebindKind: ServerKind? = null) {
         val prefs = ProxyPreferences(this)
+        val availableIps = NetworkMonitor.discoverIpv4Addresses().map { it.ipAddress }.toSet()
 
         // HTTP Proxy
         if (prefs.httpEnabled) {
-            if (forceRebind || httpServer == null || httpServer?.port != prefs.httpPort || httpServer?.isRunning != true) {
+            val bindIp = prefs.httpBindAddress.ifBlank { "0.0.0.0" }
+            if (prefs.httpPowerSave && bindIp != "0.0.0.0" && bindIp !in availableIps) {
+                httpServer?.stop()
+                httpServer = null
+                mdnsBroadcaster?.unregister(ServerKind.HTTP)
+                val msg = "Power save: $bindIp unavailable"
+                ProxyStateStore.setStatus(ServerKind.HTTP, ServerStatus.STOPPED, msg)
+                ProxyStateStore.logger.info("HTTP", msg)
+            } else if (
+                forceRebind ||
+                rebindKind == ServerKind.HTTP ||
+                httpServer == null ||
+                httpServer?.port != prefs.httpPort ||
+                httpServer?.bindAddress != bindIp ||
+                httpServer?.isRunning != true
+            ) {
                 httpServer?.stop()
                 httpServer = null
                 try {
                     val server = HttpProxyServer(
+                        bindAddress = bindIp,
                         port = prefs.httpPort,
                         authEnabled = prefs.httpAuthEnabled,
                         username = prefs.httpUsername,
@@ -2130,8 +2415,15 @@ class ProxyForegroundService : Service() {
                     httpServer = server
                     ProxyStateStore.setStatus(ServerKind.HTTP, ServerStatus.RUNNING, null)
                     ProxyStateStore.setLocalNetworkError(this, null)
+                    mdnsBroadcaster?.sync(
+                        ServerKind.HTTP,
+                        prefs.httpBroadcastHostname,
+                        prefs.httpHostname,
+                        prefs.httpPort
+                    )
                 } catch (e: Exception) {
-                    val realError = BindErrorFormatter.format(prefs.httpPort, e)
+                    mdnsBroadcaster?.unregister(ServerKind.HTTP)
+                    val realError = BindErrorFormatter.format(bindIp, prefs.httpPort, e)
                     ProxyStateStore.setStatus(ServerKind.HTTP, ServerStatus.ERROR, realError)
                     if (BindErrorFormatter.isLocalNetworkPermissionBlock(e)) {
                         ProxyStateStore.setLocalNetworkError(this, realError)
@@ -2143,16 +2435,33 @@ class ProxyForegroundService : Service() {
         } else {
             httpServer?.stop()
             httpServer = null
+            mdnsBroadcaster?.unregister(ServerKind.HTTP)
             ProxyStateStore.setStatus(ServerKind.HTTP, ServerStatus.STOPPED, null)
         }
 
         // SOCKS5/4 Proxy
         if (prefs.socksEnabled) {
-            if (forceRebind || socksServer == null || socksServer?.port != prefs.socksPort || socksServer?.isRunning != true) {
+            val bindIp = prefs.socksBindAddress.ifBlank { "0.0.0.0" }
+            if (prefs.socksPowerSave && bindIp != "0.0.0.0" && bindIp !in availableIps) {
+                socksServer?.stop()
+                socksServer = null
+                mdnsBroadcaster?.unregister(ServerKind.SOCKS)
+                val msg = "Power save: $bindIp unavailable"
+                ProxyStateStore.setStatus(ServerKind.SOCKS, ServerStatus.STOPPED, msg)
+                ProxyStateStore.logger.info("SOCKS", msg)
+            } else if (
+                forceRebind ||
+                rebindKind == ServerKind.SOCKS ||
+                socksServer == null ||
+                socksServer?.port != prefs.socksPort ||
+                socksServer?.bindAddress != bindIp ||
+                socksServer?.isRunning != true
+            ) {
                 socksServer?.stop()
                 socksServer = null
                 try {
                     val server = SocksProxyServer(
+                        bindAddress = bindIp,
                         port = prefs.socksPort,
                         authEnabled = prefs.socksAuthEnabled,
                         username = prefs.socksUsername,
@@ -2164,8 +2473,15 @@ class ProxyForegroundService : Service() {
                     socksServer = server
                     ProxyStateStore.setStatus(ServerKind.SOCKS, ServerStatus.RUNNING, null)
                     ProxyStateStore.setLocalNetworkError(this, null)
+                    mdnsBroadcaster?.sync(
+                        ServerKind.SOCKS,
+                        prefs.socksBroadcastHostname,
+                        prefs.socksHostname,
+                        prefs.socksPort
+                    )
                 } catch (e: Exception) {
-                    val realError = BindErrorFormatter.format(prefs.socksPort, e)
+                    mdnsBroadcaster?.unregister(ServerKind.SOCKS)
+                    val realError = BindErrorFormatter.format(bindIp, prefs.socksPort, e)
                     ProxyStateStore.setStatus(ServerKind.SOCKS, ServerStatus.ERROR, realError)
                     if (BindErrorFormatter.isLocalNetworkPermissionBlock(e)) {
                         ProxyStateStore.setLocalNetworkError(this, realError)
@@ -2177,19 +2493,39 @@ class ProxyForegroundService : Service() {
         } else {
             socksServer?.stop()
             socksServer = null
+            mdnsBroadcaster?.unregister(ServerKind.SOCKS)
             ProxyStateStore.setStatus(ServerKind.SOCKS, ServerStatus.STOPPED, null)
         }
 
         // PAC Server
         if (prefs.pacEnabled) {
-            if (forceRebind || pacServer == null || pacServer?.port != prefs.pacPort || pacServer?.isRunning != true) {
+            val bindIp = prefs.pacBindAddress.ifBlank { "0.0.0.0" }
+            if (prefs.pacPowerSave && bindIp != "0.0.0.0" && bindIp !in availableIps) {
+                pacServer?.stop()
+                pacServer = null
+                mdnsBroadcaster?.unregister(ServerKind.PAC)
+                val msg = "Power save: $bindIp unavailable"
+                ProxyStateStore.setStatus(ServerKind.PAC, ServerStatus.STOPPED, msg)
+                ProxyStateStore.logger.info("PAC", msg)
+            } else if (
+                forceRebind ||
+                rebindKind == ServerKind.PAC ||
+                pacServer == null ||
+                pacServer?.port != prefs.pacPort ||
+                pacServer?.bindAddress != bindIp ||
+                pacServer?.isRunning != true
+            ) {
                 pacServer?.stop()
                 pacServer = null
                 try {
                     val server = PacHttpServer(
+                        bindAddress = bindIp,
                         port = prefs.pacPort,
                         httpProxyPortProvider = { prefs.httpPort },
                         socksProxyPortProvider = { prefs.socksPort },
+                        authEnabled = prefs.pacAuthEnabled,
+                        username = prefs.pacUsername,
+                        password = prefs.pacPassword,
                         meter = ProxyStateStore.trafficMeter,
                         logger = ProxyStateStore.logger
                     )
@@ -2197,8 +2533,15 @@ class ProxyForegroundService : Service() {
                     pacServer = server
                     ProxyStateStore.setStatus(ServerKind.PAC, ServerStatus.RUNNING, null)
                     ProxyStateStore.setLocalNetworkError(this, null)
+                    mdnsBroadcaster?.sync(
+                        ServerKind.PAC,
+                        prefs.pacBroadcastHostname,
+                        prefs.pacHostname,
+                        prefs.pacPort
+                    )
                 } catch (e: Exception) {
-                    val realError = BindErrorFormatter.format(prefs.pacPort, e)
+                    mdnsBroadcaster?.unregister(ServerKind.PAC)
+                    val realError = BindErrorFormatter.format(bindIp, prefs.pacPort, e)
                     ProxyStateStore.setStatus(ServerKind.PAC, ServerStatus.ERROR, realError)
                     if (BindErrorFormatter.isLocalNetworkPermissionBlock(e)) {
                         ProxyStateStore.setLocalNetworkError(this, realError)
@@ -2210,11 +2553,13 @@ class ProxyForegroundService : Service() {
         } else {
             pacServer?.stop()
             pacServer = null
+            mdnsBroadcaster?.unregister(ServerKind.PAC)
             ProxyStateStore.setStatus(ServerKind.PAC, ServerStatus.STOPPED, null)
         }
     }
 
     private fun releaseAllResources(reason: String) {
+        mdnsBroadcaster?.unregisterAll()
         httpServer?.stop()
         httpServer = null
         socksServer?.stop()
@@ -2229,7 +2574,7 @@ class ProxyForegroundService : Service() {
 
         releaseWakeLock()
         cancelNotification()
-        ProxyStateStore.logger.info("SVC", "Released sockets, wake lock, notification ($reason)")
+        ProxyStateStore.logger.info("SVC", "Released sockets, mDNS, wake lock, notification ($reason)")
     }
 
     private fun updateWakeLock() {
@@ -2261,24 +2606,24 @@ class ProxyForegroundService : Service() {
 
     private fun buildNotification(): Notification {
         val state = ProxyStateStore.state.value
-        val activeIp = state.addresses.firstOrNull()?.ipAddress?.let {
-            String.format(Locale.US, "%s", it)
-        } ?: "0.0.0.0"
         val activePorts = buildList {
             if (state.http.status == ServerStatus.RUNNING) {
-                add("HTTP :\${String.format(Locale.ROOT, "%d", state.http.port)}")
+                add("HTTP \${LatinDigits.formatIp(state.http.bindAddress)}:\${String.format(Locale.ROOT, "%d", state.http.port)}")
             }
             if (state.socks.status == ServerStatus.RUNNING) {
-                add("SOCKS :\${String.format(Locale.ROOT, "%d", state.socks.port)}")
+                add("SOCKS \${LatinDigits.formatIp(state.socks.bindAddress)}:\${String.format(Locale.ROOT, "%d", state.socks.port)}")
             }
             if (state.pac.status == ServerStatus.RUNNING) {
-                add("PAC :\${String.format(Locale.ROOT, "%d", state.pac.port)}")
+                add("PAC \${LatinDigits.formatIp(state.pac.bindAddress)}:\${String.format(Locale.ROOT, "%d", state.pac.port)}")
             }
         }
         val contentText = if (activePorts.isEmpty()) {
-            "Starting proxy listeners..."
+            val activeIp = state.addresses.firstOrNull()?.ipAddress?.let {
+                LatinDigits.formatIp(it)
+            } ?: "0.0.0.0"
+            "Waiting for interface ($activeIp)..."
         } else {
-            "$activeIp · \${activePorts.joinToString(" · ")}"
+            activePorts.joinToString(" · ")
         }
 
         val openIntent = PendingIntent.getActivity(
@@ -2321,8 +2666,10 @@ class ProxyForegroundService : Service() {
 
     companion object {
         const val ACTION_SYNC = "action_sync"
+        const val ACTION_REBIND_SERVER = "action_rebind_server"
         const val ACTION_STOP_ALL = "action_stop_all"
         const val ACTION_BOOT_RESTART = "action_boot_restart"
+        const val EXTRA_SERVER_KIND = "extra_server_kind"
         const val NOTIFICATION_ID = 1001
 
         fun sync(context: Context) {
@@ -2336,6 +2683,18 @@ class ProxyForegroundService : Service() {
                 } else {
                     context.startService(intent)
                 }
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun rebindServer(context: Context, kind: ServerKind) {
+            val intent = Intent(context, ProxyForegroundService::class.java).apply {
+                action = ACTION_REBIND_SERVER
+                putExtra(EXTRA_SERVER_KIND, kind.name)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
             } else {
                 context.startService(intent)
             }

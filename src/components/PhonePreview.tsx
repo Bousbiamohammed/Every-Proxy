@@ -91,7 +91,12 @@ export function PhonePreview({ config }: PhonePreviewProps) {
 
   const [httpSrv, setHttpSrv] = useState<ServerState>({
     enabled: true,
+    bindIp: '192.168.43.1',
     port: String(config.httpPort),
+    powerSave: true,
+    autoStart: false,
+    broadcastHostname: false,
+    hostname: 'every-proxy.local',
     authEnabled: false,
     username: '',
     password: '',
@@ -101,7 +106,12 @@ export function PhonePreview({ config }: PhonePreviewProps) {
 
   const [socksSrv, setSocksSrv] = useState<ServerState>({
     enabled: false,
+    bindIp: '192.168.43.1',
     port: String(config.socksPort),
+    powerSave: false,
+    autoStart: false,
+    broadcastHostname: false,
+    hostname: 'socks-proxy.local',
     authEnabled: true,
     username: 'socksuser',
     password: 'changeme',
@@ -111,13 +121,26 @@ export function PhonePreview({ config }: PhonePreviewProps) {
 
   const [pacSrv, setPacSrv] = useState<ServerState>({
     enabled: true,
+    bindIp: '192.168.43.1',
     port: String(config.pacPort),
+    powerSave: true,
+    autoStart: false,
+    broadcastHostname: false,
+    hostname: 'pac-proxy.local',
     authEnabled: false,
     username: '',
     password: '',
     status: 'running',
     error: null,
   });
+
+  // Per-server Edit Sheet state
+  const [editingKind, setEditingKind] = useState<'HTTP' | 'SOCKS' | 'PAC' | null>(null);
+  const [editDraft, setEditDraft] = useState<ServerState | null>(null);
+  const [editTesting, setEditTesting] = useState(false);
+  const [editTestResult, setEditTestResult] = useState<{ ok: boolean; message: string } | null>(
+    null
+  );
 
   const [samples, setSamples] = useState<TrafficSample[]>(() =>
     Array.from({ length: 24 }, (_, i) => ({
@@ -292,8 +315,18 @@ export function PhonePreview({ config }: PhonePreviewProps) {
     if (kind !== 'SOCKS' && socksSrv.status === 'running') otherPorts.push(Number(socksSrv.port));
     if (kind !== 'PAC' && pacSrv.status === 'running') otherPorts.push(Number(pacSrv.port));
 
+    const bindIp = current.bindIp || '0.0.0.0';
+    const availableIps = new Set(activeIfaces.map((i) => i.ip));
+
+    if (current.powerSave && bindIp !== '0.0.0.0' && !availableIps.has(bindIp)) {
+      const msg = `Power save: ${bindIp} unavailable`;
+      setter((s) => ({ ...s, enabled: true, status: 'stopped', error: msg }));
+      addLog(kind, 'info', msg);
+      return;
+    }
+
     if (otherPorts.includes(portNum)) {
-      const realErr = `BindException on 0.0.0.0:${portNum}: Address already in use`;
+      const realErr = `BindException on ${bindIp}:${portNum}: Address already in use`;
       setter((s) => ({
         ...s,
         enabled: false,
@@ -307,7 +340,7 @@ export function PhonePreview({ config }: PhonePreviewProps) {
     }
 
     if (!localNetGranted) {
-      const realErr = `SecurityException on 0.0.0.0:${portNum}: Permission denied (local network permission denied or blocked by OS)`;
+      const realErr = `SecurityException on ${bindIp}:${portNum}: Permission denied (local network permission denied or blocked by OS)`;
       setter((s) => ({
         ...s,
         enabled: false,
@@ -321,11 +354,7 @@ export function PhonePreview({ config }: PhonePreviewProps) {
       return;
     }
 
-    if (
-      (kind === 'HTTP' || kind === 'SOCKS') &&
-      current.authEnabled &&
-      (!current.username.trim() || !current.password)
-    ) {
+    if (current.authEnabled && (!current.username.trim() || !current.password)) {
       setter((s) => ({
         ...s,
         enabled: false,
@@ -341,14 +370,149 @@ export function PhonePreview({ config }: PhonePreviewProps) {
     setLocalNetBindError(null);
     setter((s) => ({ ...s, enabled: true, status: 'running', error: null }));
     if (kind === 'PAC') {
-      addLog('PAC', 'info', `Listening on 0.0.0.0:${portNum}/proxy.pac`);
+      addLog('PAC', 'info', `Listening on ${bindIp}:${portNum}/proxy.pac (auth=${current.authEnabled ? 'on' : 'off'})`);
     } else {
       addLog(
         kind,
         'info',
-        `Listening on 0.0.0.0:${portNum} (auth=${current.authEnabled ? 'on' : 'off'})`
+        `Listening on ${bindIp}:${portNum} (auth=${current.authEnabled ? 'on' : 'off'})`
       );
     }
+    if (current.broadcastHostname) {
+      addLog(kind, 'info', `mDNS registered: ${current.hostname || 'every-proxy.local'} (:${portNum})`);
+    }
+  };
+
+  const openEditSheet = (kind: 'HTTP' | 'SOCKS' | 'PAC') => {
+    const current = kind === 'HTTP' ? httpSrv : kind === 'SOCKS' ? socksSrv : pacSrv;
+    const defaultIface =
+      activeIfaces.find((i) => i.kind === 'hotspot') ??
+      activeIfaces.find((i) => i.kind === 'wifi') ??
+      activeIfaces[0];
+    setEditingKind(kind);
+    setEditDraft({
+      ...current,
+      bindIp: current.bindIp || defaultIface?.ip || '0.0.0.0',
+    });
+    setEditTestResult(null);
+    setEditTesting(false);
+  };
+
+  const closeEditSheet = () => {
+    setEditingKind(null);
+    setEditDraft(null);
+    setEditTestResult(null);
+    setEditTesting(false);
+  };
+
+  const runEditSheetTest = () => {
+    if (!editingKind || !editDraft) return;
+    const portNum = Number.parseInt(editDraft.port, 10);
+    if (Number.isNaN(portNum) || portNum < 1 || portNum > 65535) {
+      setEditTestResult({ ok: false, message: 'Port must be 1–65535.' });
+      return;
+    }
+    if (editDraft.authEnabled && (!editDraft.username.trim() || !editDraft.password)) {
+      setEditTestResult({
+        ok: false,
+        message: 'Enter username and password to test Basic auth.',
+      });
+      return;
+    }
+
+    const host = editDraft.bindIp === '0.0.0.0' ? '127.0.0.1' : editDraft.bindIp;
+    setEditTesting(true);
+    setEditTestResult(null);
+
+    window.setTimeout(() => {
+      setEditTesting(false);
+      const availableIps = new Set(activeIfaces.map((i) => i.ip));
+      if (editDraft.bindIp !== '0.0.0.0' && !availableIps.has(editDraft.bindIp)) {
+        setEditTestResult({
+          ok: false,
+          message: `Failed · ConnectException: ${host}:${portNum} is unreachable (interface offline)`,
+        });
+        return;
+      }
+      if (!localNetGranted) {
+        setEditTestResult({
+          ok: false,
+          message: `Failed · SecurityException: Permission denied on ${host}:${portNum}`,
+        });
+        return;
+      }
+      const latency = 18 + Math.round(Math.random() * 44);
+      const suffix =
+        editingKind === 'PAC'
+          ? 'HTTP 200 /proxy.pac'
+          : editingKind === 'HTTP'
+            ? 'HTTP/1.1 200 OK via api.ipify.org'
+            : 'SOCKS5 CONNECT succeeded';
+      setEditTestResult({
+        ok: true,
+        message: `OK (${latency} ms) · ${host}:${portNum} · ${suffix} (not saved)`,
+      });
+    }, 360);
+  };
+
+  const saveEditSheet = () => {
+    if (!editingKind || !editDraft) return;
+    const portNum = Number.parseInt(editDraft.port, 10);
+    if (Number.isNaN(portNum) || portNum < 1 || portNum > 65535) {
+      setEditTestResult({ ok: false, message: 'Port must be 1–65535.' });
+      return;
+    }
+    if (editDraft.authEnabled && (!editDraft.username.trim() || !editDraft.password)) {
+      setEditTestResult({
+        ok: false,
+        message: 'Username and password are required when Basic authentication is ON.',
+      });
+      return;
+    }
+
+    const setter =
+      editingKind === 'HTTP' ? setHttpSrv : editingKind === 'SOCKS' ? setSocksSrv : setPacSrv;
+    const current =
+      editingKind === 'HTTP' ? httpSrv : editingKind === 'SOCKS' ? socksSrv : pacSrv;
+    const wasRunningOrEnabled = current.status === 'running' || current.enabled;
+    const cleanHostname =
+      editDraft.hostname.trim() || `${editingKind.toLowerCase()}-proxy.local`;
+    const availableIps = new Set(activeIfaces.map((i) => i.ip));
+
+    const updated: ServerState = {
+      ...editDraft,
+      port: String(portNum),
+      hostname: cleanHostname,
+      error: null,
+    };
+
+    if (wasRunningOrEnabled) {
+      if (
+        updated.powerSave &&
+        updated.bindIp !== '0.0.0.0' &&
+        !availableIps.has(updated.bindIp)
+      ) {
+        const msg = `Power save: ${updated.bindIp} unavailable`;
+        setter({ ...updated, enabled: true, status: 'stopped', error: msg });
+        addLog(editingKind, 'info', msg);
+      } else {
+        setter({ ...updated, enabled: true, status: 'running', error: null });
+        addLog(
+          editingKind,
+          'info',
+          `Rebound ${updated.bindIp}:${portNum}${
+            editingKind === 'PAC' ? '/proxy.pac' : ''
+          } (auth=${updated.authEnabled ? 'on' : 'off'})`
+        );
+        if (updated.broadcastHostname) {
+          addLog(editingKind, 'info', `mDNS registered: ${cleanHostname} (:${portNum})`);
+        }
+      }
+    } else {
+      setter({ ...updated, status: 'stopped', error: null });
+      addLog(editingKind, 'info', `Saved config (${updated.bindIp}:${portNum})`);
+    }
+    closeEditSheet();
   };
 
   const stopAllFromNotification = () => {
@@ -387,9 +551,11 @@ export function PhonePreview({ config }: PhonePreviewProps) {
   };
 
   const toggleInterface = (id: string) => {
-    setInterfaces((prev) =>
-      prev.map((iface) => (iface.id === id ? { ...iface, active: !iface.active } : iface))
+    const nextInterfaces = interfaces.map((iface) =>
+      iface.id === id ? { ...iface, active: !iface.active } : iface
     );
+    setInterfaces(nextInterfaces);
+    const availableIps = new Set(nextInterfaces.filter((i) => i.active).map((i) => i.ip));
     const target = interfaces.find((i) => i.id === id);
     if (target) {
       addLog(
@@ -397,10 +563,29 @@ export function PhonePreview({ config }: PhonePreviewProps) {
         'info',
         `${target.name} (${KIND_LABELS[target.kind]}) ${target.active ? 'disconnected' : 'connected'}`
       );
-      if (anyRunning) {
-        addLog('NET', 'info', 'Network/hotspot changed — rebinding active listeners');
-      }
     }
+
+    // Power save: auto-stop servers whose selected IP disappeared, and auto-restart when it returns
+    const syncPowerSave = (
+      kind: 'HTTP' | 'SOCKS' | 'PAC',
+      srv: ServerState,
+      setter: React.Dispatch<React.SetStateAction<ServerState>>
+    ) => {
+      if (!srv.enabled || !srv.powerSave || srv.bindIp === '0.0.0.0') return;
+      const ipPresent = availableIps.has(srv.bindIp);
+      if (!ipPresent && srv.status === 'running') {
+        const msg = `Power save: ${srv.bindIp} unavailable`;
+        setter((s) => ({ ...s, status: 'stopped', error: msg }));
+        addLog(kind, 'info', msg);
+      } else if (ipPresent && srv.status === 'stopped') {
+        setter((s) => ({ ...s, status: 'running', error: null }));
+        addLog(kind, 'info', `Power save resumed ${srv.bindIp}:${srv.port}`);
+      }
+    };
+
+    syncPowerSave('HTTP', httpSrv, setHttpSrv);
+    syncPowerSave('SOCKS', socksSrv, setSocksSrv);
+    syncPowerSave('PAC', pacSrv, setPacSrv);
   };
 
   const runSimulatedTest = () => {
@@ -1071,12 +1256,13 @@ export function PhonePreview({ config }: PhonePreviewProps) {
                         </div>
                       )}
 
-                      {/* Server Cards */}
+                      {/* Server Cards — tap card to open Edit Sheet */}
                       <ServerCard
                         title="HTTP / HTTPS Proxy"
-                        endpoint={`0.0.0.0:${httpSrv.port}`}
+                        endpoint={`${httpSrv.bindIp}:${httpSrv.port}`}
                         state={httpSrv}
                         showAuth
+                        onEdit={() => openEditSheet('HTTP')}
                         onToggle={(checked) => validateAndToggle('HTTP', checked)}
                         onPortChange={(port) => setHttpSrv((s) => ({ ...s, port, error: null }))}
                         onAuthToggle={(authEnabled) =>
@@ -1088,9 +1274,10 @@ export function PhonePreview({ config }: PhonePreviewProps) {
 
                       <ServerCard
                         title="SOCKS5 / SOCKS4 Proxy"
-                        endpoint={`0.0.0.0:${socksSrv.port}`}
+                        endpoint={`${socksSrv.bindIp}:${socksSrv.port}`}
                         state={socksSrv}
                         showAuth
+                        onEdit={() => openEditSheet('SOCKS')}
                         onToggle={(checked) => validateAndToggle('SOCKS', checked)}
                         onPortChange={(port) => setSocksSrv((s) => ({ ...s, port, error: null }))}
                         onAuthToggle={(authEnabled) =>
@@ -1102,9 +1289,10 @@ export function PhonePreview({ config }: PhonePreviewProps) {
 
                       <ServerCard
                         title="PAC Auto-Config Server"
-                        endpoint={`0.0.0.0:${pacSrv.port}/proxy.pac`}
+                        endpoint={`${pacSrv.bindIp}:${pacSrv.port}/proxy.pac`}
                         state={pacSrv}
                         showAuth={false}
+                        onEdit={() => openEditSheet('PAC')}
                         onToggle={(checked) => validateAndToggle('PAC', checked)}
                         onPortChange={(port) => setPacSrv((s) => ({ ...s, port, error: null }))}
                       />
@@ -1641,6 +1829,206 @@ export function PhonePreview({ config }: PhonePreviewProps) {
           </div>
         </div>
       )}
+
+      {/* Per-Server Edit Bottom Sheet */}
+      {editingKind && editDraft && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Edit ${editingKind} server`}
+          className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50 p-0 sm:items-center sm:p-4"
+          onClick={closeEditSheet}
+        >
+          <div
+            className="phone-scroll max-h-[92vh] w-full max-w-md overflow-y-auto rounded-t-2xl border border-[#E2E8F0] bg-white p-5 shadow-xl sm:rounded-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-base font-semibold text-[#0F172A]">
+                {editingKind === 'HTTP'
+                  ? 'Edit HTTP / HTTPS Proxy'
+                  : editingKind === 'SOCKS'
+                    ? 'Edit SOCKS5 / SOCKS4 Proxy'
+                    : 'Edit PAC Auto-Config Server'}
+              </h3>
+              <button
+                type="button"
+                onClick={closeEditSheet}
+                aria-label="Close edit sheet"
+                className="rounded-md p-1 text-[#64748B] hover:bg-[#F1F5F9] hover:text-[#0F172A] cursor-pointer"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-3.5">
+              {/* 1. IP Address dropdown */}
+              <label className="flex flex-col gap-1">
+                <span className="text-xs font-medium text-[#0F172A]">IP Address</span>
+                <select
+                  value={editDraft.bindIp}
+                  onChange={(e) => setEditDraft((d) => (d ? { ...d, bindIp: e.target.value } : d))}
+                  dir="ltr"
+                  className="h-9 rounded-lg border border-[#CBD5E1] bg-white px-2.5 font-mono text-xs text-[#0F172A]"
+                >
+                  {activeIfaces.map((iface) => (
+                    <option key={iface.id} value={iface.ip}>
+                      {iface.ip} ({iface.name} · {KIND_LABELS[iface.kind]})
+                    </option>
+                  ))}
+                  {editDraft.bindIp !== '0.0.0.0' &&
+                    !activeIfaces.some((i) => i.ip === editDraft.bindIp) && (
+                      <option value={editDraft.bindIp}>
+                        {editDraft.bindIp} (saved · offline)
+                      </option>
+                    )}
+                  <option value="0.0.0.0">0.0.0.0 (All interfaces)</option>
+                </select>
+              </label>
+
+              {/* 2. Port (Western digits only) */}
+              <label className="flex flex-col gap-1">
+                <span className="text-xs font-medium text-[#0F172A]">Port</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  maxLength={5}
+                  dir="ltr"
+                  value={editDraft.port}
+                  onChange={(e) =>
+                    setEditDraft((d) => (d ? { ...d, port: sanitizeDigitsOnly(e.target.value) } : d))
+                  }
+                  className="h-9 rounded-lg border border-[#CBD5E1] px-2.5 font-mono text-xs tabular-nums text-[#0F172A]"
+                />
+              </label>
+
+              {/* 3–6. Power save, Auto start, mDNS Broadcast, Basic auth */}
+              <div className="divide-y divide-[#F1F5F9] rounded-lg border border-[#E2E8F0] px-3">
+                <ToggleRow
+                  label="Power save"
+                  hint="Stop when selected IP disappears; restart when it returns"
+                  checked={editDraft.powerSave}
+                  onToggle={() =>
+                    setEditDraft((d) => (d ? { ...d, powerSave: !d.powerSave } : d))
+                  }
+                />
+
+                <ToggleRow
+                  label="Auto start"
+                  hint="Start this server automatically on boot"
+                  checked={editDraft.autoStart}
+                  onToggle={() =>
+                    setEditDraft((d) => (d ? { ...d, autoStart: !d.autoStart } : d))
+                  }
+                />
+
+                <ToggleRow
+                  label="Broadcast hostname (mDNS)"
+                  hint="Advertise via NsdManager so clients connect by name"
+                  checked={editDraft.broadcastHostname}
+                  onToggle={() =>
+                    setEditDraft((d) => (d ? { ...d, broadcastHostname: !d.broadcastHostname } : d))
+                  }
+                />
+
+                <ToggleRow
+                  label="Basic authentication"
+                  hint="Applies to this server only"
+                  checked={editDraft.authEnabled}
+                  onToggle={() =>
+                    setEditDraft((d) => (d ? { ...d, authEnabled: !d.authEnabled } : d))
+                  }
+                />
+              </div>
+
+              {editDraft.broadcastHostname && (
+                <label className="flex flex-col gap-1">
+                  <span className="text-xs font-medium text-[#0F172A]">Hostname</span>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={editDraft.hostname}
+                    onChange={(e) =>
+                      setEditDraft((d) => (d ? { ...d, hostname: e.target.value } : d))
+                    }
+                    placeholder="every-proxy.local"
+                    className="h-9 rounded-lg border border-[#CBD5E1] px-2.5 font-mono text-xs text-[#0F172A]"
+                  />
+                </label>
+              )}
+
+              {editDraft.authEnabled && (
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="flex flex-col gap-1">
+                    <span className="text-xs font-medium text-[#0F172A]">Username</span>
+                    <input
+                      type="text"
+                      value={editDraft.username}
+                      onChange={(e) =>
+                        setEditDraft((d) => (d ? { ...d, username: e.target.value } : d))
+                      }
+                      className="h-9 rounded-lg border border-[#CBD5E1] px-2.5 text-xs text-[#0F172A]"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-xs font-medium text-[#0F172A]">Password</span>
+                    <input
+                      type="password"
+                      value={editDraft.password}
+                      onChange={(e) =>
+                        setEditDraft((d) => (d ? { ...d, password: e.target.value } : d))
+                      }
+                      className="h-9 rounded-lg border border-[#CBD5E1] px-2.5 text-xs text-[#0F172A]"
+                    />
+                  </label>
+                </div>
+              )}
+
+              {/* 7. Non-saving Test button */}
+              <button
+                type="button"
+                onClick={runEditSheetTest}
+                disabled={editTesting}
+                className="h-9 w-full rounded-lg border border-[#CBD5E1] bg-white text-xs font-medium text-[#0F172A] hover:bg-[#F1F5F9] disabled:opacity-60 cursor-pointer"
+              >
+                {editTesting ? 'Testing connection...' : 'Test connection (without saving)'}
+              </button>
+
+              {editTestResult && (
+                <div
+                  dir="ltr"
+                  className={`rounded-lg border px-3 py-2 font-mono text-[11px] leading-relaxed break-words ${
+                    editTestResult.ok
+                      ? 'border-[#BBF7D0] bg-[#F0FDF4] text-[#15803D]'
+                      : 'border-[#FECACA] bg-[#FEF2F2] text-[#B91C1C]'
+                  }`}
+                >
+                  {editTestResult.message}
+                </div>
+              )}
+
+              {/* 8. Cancel and Save */}
+              <div className="flex gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={closeEditSheet}
+                  className="h-9 flex-1 rounded-lg border border-[#E2E8F0] text-xs font-medium text-[#475569] hover:bg-[#F1F5F9] cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={saveEditSheet}
+                  className="h-9 flex-1 rounded-lg bg-[#2563EB] text-xs font-medium text-white hover:bg-[#1D4ED8] cursor-pointer"
+                >
+                  Save
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -1728,6 +2116,7 @@ interface ServerCardProps {
   endpoint: string;
   state: ServerState;
   showAuth: boolean;
+  onEdit: () => void;
   onToggle: (checked: boolean) => void;
   onPortChange: (port: string) => void;
   onAuthToggle?: (enabled: boolean) => void;
@@ -1740,6 +2129,7 @@ function ServerCard({
   endpoint,
   state,
   showAuth,
+  onEdit,
   onToggle,
   onPortChange,
   onAuthToggle,
@@ -1751,22 +2141,52 @@ function ServerCard({
       ? `Running · ${endpoint}`
       : state.status === 'error'
         ? `Error · ${state.error ?? 'Bind failed'}`
-        : `Stopped · ${endpoint}`;
+        : state.error
+          ? `Stopped (${state.error}) · ${endpoint}`
+          : `Stopped · ${endpoint}`;
 
   const statusColor =
     state.status === 'running'
       ? 'text-[#15803D]'
       : state.status === 'error'
         ? 'text-[#B91C1C]'
-        : 'text-[#64748B]';
+        : state.error
+          ? 'text-[#B45309]'
+          : 'text-[#64748B]';
+
+  const metaFlags = [
+    state.powerSave ? 'Power save' : null,
+    state.autoStart ? 'Auto start' : null,
+    state.broadcastHostname ? `mDNS: ${state.hostname}` : null,
+    state.authEnabled ? 'Auth' : null,
+  ].filter(Boolean);
 
   return (
-    <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">
+    <div
+      onClick={onEdit}
+      role="button"
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onEdit();
+        }
+      }}
+      className="rounded-xl border border-[#E2E8F0] bg-white p-3.5 text-left transition-colors hover:border-[#93C5FD] cursor-pointer"
+    >
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="text-sm font-semibold text-[#0F172A]">{title}</div>
-          <div className={`mt-0.5 truncate font-mono text-[11px] tabular-nums ${statusColor}`}>
+          <div
+            dir="ltr"
+            className={`mt-0.5 truncate font-mono text-[11px] tabular-nums ${statusColor}`}
+          >
             {statusText}
+          </div>
+          <div dir="ltr" className="mt-0.5 truncate text-[10px] text-[#64748B]">
+            {metaFlags.length > 0
+              ? metaFlags.join(' · ')
+              : 'Tap card to edit IP, Power save, Auto start, mDNS & auth'}
           </div>
         </div>
         <button
@@ -1774,7 +2194,10 @@ function ServerCard({
           role="switch"
           aria-checked={state.status === 'running'}
           aria-label={`Toggle ${title}`}
-          onClick={() => onToggle(state.status !== 'running')}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggle(state.status !== 'running');
+          }}
           className={`relative mt-0.5 h-6 w-11 rounded-full transition-colors cursor-pointer shrink-0 ${
             state.status === 'running' ? 'bg-[#2563EB]' : 'bg-[#CBD5E1]'
           }`}
@@ -1787,7 +2210,10 @@ function ServerCard({
         </button>
       </div>
 
-      <label className="mt-2.5 flex flex-col gap-1">
+      <label
+        className="mt-2.5 flex flex-col gap-1"
+        onClick={(e) => e.stopPropagation()}
+      >
         <span className="text-[11px] text-[#475569]">Port</span>
         <input
           type="text"
@@ -1804,7 +2230,7 @@ function ServerCard({
       </label>
 
       {showAuth && onAuthToggle && onUserChange && onPassChange && (
-        <div className="mt-2.5">
+        <div className="mt-2.5" onClick={(e) => e.stopPropagation()}>
           <div className="flex items-center justify-between">
             <span className="text-xs text-[#475569]">Require authentication</span>
             <button

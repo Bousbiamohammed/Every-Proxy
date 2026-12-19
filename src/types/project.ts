@@ -28,7 +28,12 @@ export interface NetworkIface {
 
 export interface ServerState {
   enabled: boolean;
+  bindIp: string;
   port: string;
+  powerSave: boolean;
+  autoStart: boolean;
+  broadcastHostname: boolean;
+  hostname: string;
   authEnabled: boolean;
   username: string;
   password: string;
