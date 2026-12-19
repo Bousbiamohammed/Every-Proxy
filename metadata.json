@@ -1,0 +1,6 @@
+{
+  "name": "ProxyRelay Studio",
+  "description": "Generate, preview, and download a native Kotlin and XML Material Components Android proxy server app (HTTP/HTTPS, SOCKS5/4, PAC) targeting Android 15 (API 35).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
